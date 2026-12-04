@@ -1,0 +1,22 @@
+\documentclass{article}
+\begin{document}
+
+\section{Búsqueda Híbrida}
+Combinamos recuperación léxica y densa en CPU.
+
+\subsection{Similitud Coseno}
+Para vectores normalizados $u, v \in \mathbb{R}^d$:
+
+\begin{equation}
+\cos(\theta) = \frac{u \cdot v}{\|u\|_2 \, \|v\|_2} = \sum_{j=1}^{d} u_j v_j
+\end{equation}
+
+\subsection{Fusión de Rankings}
+La fusión recíproca evita calibrar escalas incompatibles:
+
+\begin{align*}
+s_{\text{RRF}}(d) &= \frac{1}{k + r_{\text{BM25}}(d)} + \frac{1}{k + r_{\text{vec}}(d)} \\
+r(d) &\in \{1, 2, \dots, N\}
+\end{align*}
+
+\end{document}

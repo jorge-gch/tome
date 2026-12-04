@@ -1,0 +1,122 @@
+[
+  {
+    "query": "saturación de frecuencia de término k1 y normalización de longitud b en BM25",
+    "expected_doc": "notes/bm25_and_fts.md",
+    "expected_section": "Modelo BM25",
+    "category": "formula"
+  },
+  {
+    "query": "cómo maneja SQLite FTS5 las tildes y diacríticos en español",
+    "expected_doc": "notes/bm25_and_fts.md",
+    "expected_section": "Tokenización con FTS5 y unicode61",
+    "category": "concept"
+  },
+  {
+    "query": "evitar errores de sintaxis en consultas FTS5 con símbolos : - ( ) *",
+    "expected_doc": "notes/bm25_and_fts.md",
+    "expected_section": "Tokenización con FTS5 y unicode61",
+    "category": "concept"
+  },
+  {
+    "query": "valores estándar de k1 y b en recuperación léxica",
+    "expected_doc": "notes/bm25_and_fts.md",
+    "expected_section": "Modelo BM25",
+    "category": "formula"
+  },
+  {
+    "query": "modelos asimétricos E5 frente a MiniLM multilingüe sin prefijos manuales",
+    "expected_doc": "notes/vector_search.md",
+    "expected_section": "Embeddings Multilingües con ONNX",
+    "category": "concept"
+  },
+  {
+    "query": "paraphrase-multilingual-MiniLM-L12-v2 384 dimensiones fastembed ONNX",
+    "expected_doc": "notes/vector_search.md",
+    "expected_section": "Embeddings Multilingües con ONNX",
+    "category": "identifier"
+  },
+  {
+    "query": "convertir distancia coseno de sqlite-vec vec0 a similitud coseno",
+    "expected_doc": "notes/vector_search.md",
+    "expected_section": "Vecinos Más Cercanos con sqlite-vec",
+    "category": "formula"
+  },
+  {
+    "query": "over-fetching de vecinos KNN al combinar filtros doc_type y path_prefix",
+    "expected_doc": "notes/vector_search.md",
+    "expected_section": "Vecinos Más Cercanos con sqlite-vec",
+    "category": "concept"
+  },
+  {
+    "query": "fórmula de Reciprocal Rank Fusion con constante de suavizado k=60",
+    "expected_doc": "notes/rrf_and_reranking.tex",
+    "expected_section": "Reciprocal Rank Fusion",
+    "category": "formula"
+  },
+  {
+    "query": "por qué RRF combina rankings sin calibrar escalas incompatibles",
+    "expected_doc": "notes/rrf_and_reranking.tex",
+    "expected_section": "Reciprocal Rank Fusion",
+    "category": "concept"
+  },
+  {
+    "query": "diferencia entre bi-encoder y cross-encoder en CPU",
+    "expected_doc": "notes/rrf_and_reranking.tex",
+    "expected_section": "Bi-Encoder frente a Cross-Encoder",
+    "category": "concept"
+  },
+  {
+    "query": "ecuación matemática de Mean Reciprocal Rank MRR y Recall@K",
+    "expected_doc": "notes/rrf_and_reranking.tex",
+    "expected_section": "Métricas de Evaluación IR",
+    "category": "formula"
+  },
+  {
+    "query": "compute_bm25_idf(doc_freq, total_docs)",
+    "expected_doc": "code/ranking.py",
+    "expected_section": "compute_bm25_idf",
+    "category": "identifier"
+  },
+  {
+    "query": "función en Python para calcular cosine_similarity entre dos vectores",
+    "expected_doc": "code/ranking.py",
+    "expected_section": "cosine_similarity",
+    "category": "identifier"
+  },
+  {
+    "query": "implementación Python de reciprocal_rank_fusion con ranks",
+    "expected_doc": "code/ranking.py",
+    "expected_section": "reciprocal_rank_fusion",
+    "category": "identifier"
+  },
+  {
+    "query": "mean_reciprocal_rank first_relevant_ranks",
+    "expected_doc": "code/ranking.py",
+    "expected_section": "mean_reciprocal_rank",
+    "category": "identifier"
+  },
+  {
+    "query": "ON DELETE CASCADE FOREIGN KEY doc_path REFERENCES documents",
+    "expected_doc": "code/schema.sql",
+    "expected_section": "chunks",
+    "category": "identifier"
+  },
+  {
+    "query": "CREATE VIRTUAL TABLE chunks_fts USING fts5 unicode61",
+    "expected_doc": "code/schema.sql",
+    "expected_section": "chunks_fts",
+    "category": "identifier"
+  },
+  {
+    "query": "dot_product_f32 float* a float* b std::size_t dim",
+    "expected_doc": "code/simd_dot.cpp",
+    "expected_section": "dot_product_f32",
+    "category": "identifier"
+  },
+  {
+    "query": "normalización L2 de un std::vector<float> en C++ l2_normalize",
+    "expected_doc": "code/simd_dot.cpp",
+    "expected_section": "l2_normalize",
+    "category": "identifier"
+  }
+]

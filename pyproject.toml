@@ -1,0 +1,50 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tome"
+version = "0.1.0"
+description = "Local-first hybrid search engine (BM25 + Vector + RRF + Rerank) for technical notes, PDFs, and source code."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { file = "LICENSE" }
+dependencies = [
+    "fastembed>=0.4.0",
+    "httpx>=0.27.0",
+    "pymupdf>=1.24.0",
+    "rich>=13.7.0",
+    "sqlite-vec>=0.1.6",
+    "tree-sitter>=0.23.0",
+    "tree-sitter-language-pack>=0.6.0",
+    "typer>=0.12.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.6.0",
+]
+
+[project.scripts]
+tome = "tome.cli.main:app"
+
+[project.urls]
+Repository = "https://github.com/jorge-gch/tome"
+Issues = "https://github.com/jorge-gch/tome/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tome"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra -q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

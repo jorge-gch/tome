@@ -1,0 +1,26 @@
+\documentclass{article}
+\begin{document}
+
+\section{Fusión Híbrida y Reranking}
+
+\subsection{Reciprocal Rank Fusion}
+Reciprocal Rank Fusion (RRF) combina rankings heterogéneos de BM25 y búsqueda vectorial sin necesidad de calibrar escalas de puntuación incompatibles:
+
+\begin{equation}
+\text{RRF}(d) = \sum_{r \in R} \frac{w_r}{k + \text{rank}_r(d)}, \quad k = 60
+\end{equation}
+
+La constante de suavizado $k = 60$ reduce el impacto excesivo de outliers en la posición 1 y favorece el consenso entre múltiples recuperadores.
+
+\subsection{Bi-Encoder frente a Cross-Encoder}
+Un bi-encoder codifica consulta y documento por separado para habilitar búsqueda rápida por vecinos más cercanos, mientras que un cross-encoder procesa conjuntamente el par $(q, d)$ con atención cruzada completa. Por su mayor costo computacional en CPU, el cross-encoder se aplica únicamente sobre los mejores $N$ candidatos devueltos por RRF.
+
+\subsection{Métricas de Evaluación IR}
+El Mean Reciprocal Rank (MRR) evalúa qué tan arriba aparece el primer resultado relevante:
+
+\begin{align}
+\text{MRR} &= \frac{1}{|Q|} \sum_{q \in Q} \frac{1}{\text{rank}_q} \\
+\text{Recall@}K &= \frac{1}{|Q|} \sum_{q \in Q} \mathbb{I}(\text{rank}_q \le K)
+\end{align}
+
+\end{document}
