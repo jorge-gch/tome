@@ -844,6 +844,7 @@ class HybridDatabase:
         doc_type: DocType | None = None,
         path_prefix: str | None = None,
         operator: str = "AND",
+        tag: str | None = None,
     ) -> list[tuple[Chunk, float]]:
         """Run lexical BM25 search via FTS5. Higher returned score means better relevance."""
         fts_query = sanitize_fts_query(query, operator=operator)
@@ -860,6 +861,14 @@ class HybridDatabase:
         if path_prefix:
             where_clauses.append(r"c.doc_path LIKE ? ESCAPE '\'")
             params.append(_escape_like_prefix(path_prefix))
+
+        norm_tag = tag.strip().lstrip("#").lower() if tag else ""
+        if norm_tag:
+            where_clauses.append(
+                "EXISTS (SELECT 1 FROM json_each(c.metadata_json, '$.extra.tags') "
+                "WHERE lower(value) = ?)"
+            )
+            params.append(norm_tag)
 
         params.append(top_k)
         sql = f"""
@@ -886,6 +895,7 @@ class HybridDatabase:
         top_k: int = 20,
         doc_type: DocType | None = None,
         path_prefix: str | None = None,
+        tag: str | None = None,
     ) -> list[tuple[Chunk, float]]:
         """Run dense cosine similarity search via sqlite-vec with native doc_type pre-filtering."""
         if top_k < 1:
@@ -897,8 +907,9 @@ class HybridDatabase:
             )
 
         serialized = serialize_f32(query_embedding)
+        norm_tag = tag.strip().lstrip("#").lower() if tag else ""
 
-        if not path_prefix:
+        if not path_prefix and not norm_tag:
             where_clauses = ["v.embedding MATCH ?", "k = ?"]
             params: list[object] = [serialized, top_k]
             if doc_type is not None:
@@ -935,7 +946,7 @@ class HybridDatabase:
             if pool_size == 0:
                 return []
 
-            escaped_prefix = _escape_like_prefix(path_prefix)
+            escaped_prefix = _escape_like_prefix(path_prefix) if path_prefix else None
             knn_k = min(pool_size, max(top_k * 5, 50))
             while True:
                 where_clauses = ["v.embedding MATCH ?", "k = ?"]
@@ -943,8 +954,15 @@ class HybridDatabase:
                 if doc_type is not None:
                     where_clauses.append("v.doc_type = ?")
                     params.append(doc_type.value)
-                where_clauses.append(r"c.doc_path LIKE ? ESCAPE '\'")
-                params.append(escaped_prefix)
+                if escaped_prefix is not None:
+                    where_clauses.append(r"c.doc_path LIKE ? ESCAPE '\'")
+                    params.append(escaped_prefix)
+                if norm_tag:
+                    where_clauses.append(
+                        "EXISTS (SELECT 1 FROM json_each(c.metadata_json, '$.extra.tags') "
+                        "WHERE lower(value) = ?)"
+                    )
+                    params.append(norm_tag)
                 params.append(top_k)
                 sql = f"""
                     SELECT

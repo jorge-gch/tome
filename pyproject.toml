@@ -27,6 +27,9 @@ dev = [
     "pytest-cov>=5.0.0",
     "ruff>=0.6.0",
 ]
+watch = [
+    "watchfiles>=0.24.0",
+]
 
 [project.scripts]
 tome = "tome.cli.main:app"

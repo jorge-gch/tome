@@ -47,6 +47,7 @@ A **100% local** hybrid search engine for technical notes (`.md`, `.tex`), PDFs,
        CLI (Typer + Rich)              OllamaSynthesizer (httpx)
   index · search · status · list     ask (strict citations + anti-
   remove · doctor · benchmark            prompt-injection tags)
+  shell (warm REPL) · watch · mcp
 ```
 
 ---
@@ -68,7 +69,7 @@ tome index examples/sample_corpus
 ## Usage
 
 ### 1. Incremental Multi-Directory Indexing
-Indexes multiple directories safely under isolated `sources`, skips unchanged files via `mtime_ns + size_bytes` fast-path (or `--verify-hashes` for full SHA-256 verification), globally batches embeddings, and cleans up deleted files only within their own source:
+Indexes multiple directories safely under isolated `sources`, respects `.gitignore` and `.tomeignore` rules, skips unchanged files via `mtime_ns + size_bytes` fast-path (or `--verify-hashes` for full SHA-256 verification), globally batches embeddings, and cleans up deleted files only within their own source:
 ```bash
 tome index ~/notes
 tome index ~/projects/my-app
@@ -76,13 +77,16 @@ tome index ~/notes --verify-hashes
 tome status
 ```
 
+Markdown YAML frontmatter (`title`, `tags` in inline `[a, b]` or bullet list format) is automatically stripped from indexed content while preserving exact original line numbers for citations.
+
 ### 2. Hybrid Terminal Search
 ```bash
 # Default mode: hybrid (BM25 + Vector + RRF) + Cross-Encoder reranking
 tome search "BM25 term frequency saturation k1 and length normalization b" --show-scores
 
-# Exact identifier search filtered by document type and path prefix
+# Exact identifier search filtered by document type, path prefix, or frontmatter tag
 tome search "compute_bm25_idf(doc_freq)" --mode bm25 --type code --path code/
+tome search "reciprocal rank" --tag ir
 
 # Fast hybrid search without cross-encoder reranking, JSON/plain scripting output
 tome search "bi-encoder vs cross-encoder" --no-rerank --format json
@@ -101,7 +105,33 @@ tome ask "How does FTS5 handle Spanish diacritics?" --model qwen2.5:7b --no-rera
 tome ask "Summarize HybridClient" --format json
 ```
 
-### 4. Index Management & Diagnostics
+### 4. Interactive Warm REPL, Auto-Watcher & MCP Server
+```bash
+# Keep ONNX embedder and reranker warm in RAM for instant repeat queries
+tome shell
+# Inside shell: /mode bm25 | /k 5 | /type code | /path src/ | /tag ir | /scores | /ask <q> | /status
+
+# Auto-index on file changes (uses optional `watchfiles` via `pip install -e ".[watch]"`,
+# or falls back automatically to fast stat polling)
+tome watch ~/notes --interval 1.0
+
+# Start a zero-dependency local MCP (JSON-RPC 2.0) stdio server for AI coding agents
+tome mcp
+```
+
+Example MCP client configuration (`tome_search`, `tome_status`, `tome_list_documents`, `tome_ask`):
+```json
+{
+  "mcpServers": {
+    "tome": {
+      "command": "tome",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+### 5. Index Management & Diagnostics
 ```bash
 tome --version
 tome list --type code --limit 20
@@ -112,7 +142,7 @@ tome doctor --check-ollama
 tome benchmark
 ```
 
-### 5. Configuration (TOML + Environment Variables)
+### 6. Configuration (TOML + Environment Variables)
 Configuration loads in precedence order:
 `defaults < ~/.tome/config.toml < ./.tome.toml < TOME_* env vars < CLI flags`.
 

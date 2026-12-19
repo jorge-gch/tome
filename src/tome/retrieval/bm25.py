@@ -21,6 +21,7 @@ class BM25Retriever:
         top_k: int = 50,
         doc_type: DocType | None = None,
         path_prefix: str | None = None,
+        tag: str | None = None,
     ) -> list[tuple[Chunk, float]]:
         """Retrieve top-k chunks ranked by descending BM25 relevance."""
         if top_k < 1:
@@ -36,6 +37,7 @@ class BM25Retriever:
             doc_type=doc_type,
             path_prefix=path_prefix,
             operator="AND",
+            tag=tag,
         )
         if self.fallback_to_or and len(hits) < top_k:
             or_expr = sanitize_bm25_query(query, operator="OR")
@@ -46,6 +48,7 @@ class BM25Retriever:
                     doc_type=doc_type,
                     path_prefix=path_prefix,
                     operator="OR",
+                    tag=tag,
                 )
                 seen_ids = {chunk.chunk_id for chunk, _ in hits}
                 for chunk, score in or_hits:

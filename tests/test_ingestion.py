@@ -334,3 +334,77 @@ def test_scanner_mtime_size_fast_path_and_verify_hashes(
     third = scanner.scan(tmp_path, known_stats=known_stats, verify_hashes=True)
     assert hash_calls == 1
     assert third.unchanged_paths == ("cached.md",)
+
+
+def test_scanner_respects_gitignore_tomeignore_negation_and_expanded_dirs(tmp_path: Path) -> None:
+    (tmp_path / ".gitignore").write_text(
+        "*.generated.py\ndrafts/\n!drafts/keep.md\nsecret.md\n!secret.md\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".tomeignore").write_text("private/\n", encoding="utf-8")
+
+    (tmp_path / "good.md").write_text("# Good\n", encoding="utf-8")
+    (tmp_path / "secret.md").write_text("# Kept via negation\n", encoding="utf-8")
+    (tmp_path / "schema.generated.py").write_text("x = 1\n", encoding="utf-8")
+
+    # Ignored directory rules
+    drafts = tmp_path / "drafts"
+    drafts.mkdir()
+    (drafts / "wip.md").write_text("# WIP\n", encoding="utf-8")
+    private = tmp_path / "private"
+    private.mkdir()
+    (private / "diary.md").write_text("# Private\n", encoding="utf-8")
+
+    # Nested .gitignore
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / ".gitignore").write_text("local_ignore.py\n", encoding="utf-8")
+    (sub / "local_ignore.py").write_text("x = 2\n", encoding="utf-8")
+    (sub / "included.py").write_text("def ok(): pass\n", encoding="utf-8")
+
+    # Expanded default ignored directories
+    for ignored_dir in ("venv", "build", "dist", ".next", "target", ".mypy_cache", ".tome"):
+        d = tmp_path / ignored_dir
+        d.mkdir()
+        (d / "skip.py").write_text("x = 3\n", encoding="utf-8")
+
+    scanner = DirectoryScanner(respect_gitignore=True)
+    result = scanner.scan(tmp_path)
+    discovered = [f.relative_path for f in result.new_files]
+    assert discovered == ["good.md", "secret.md", "sub/included.py"]
+
+
+def test_notes_parser_yaml_frontmatter_tags_and_line_numbers() -> None:
+    parser = NotesParser(max_chunk_chars=1500, chunk_overlap_chars=100)
+
+    inline_md = (
+        "---\n"
+        "title: BM25 Notes\n"
+        "tags: [IR, #bm25, 'Retrieval', ir]\n"
+        "---\n"
+        "# Heading\n"
+        "Body text about ranking.\n"
+    )
+    chunks = parser.parse_text(inline_md, doc_path="fm_inline.md", doc_type=DocType.MARKDOWN)
+    assert len(chunks) == 1
+    c = chunks[0]
+    assert "---" not in c.content
+    assert c.metadata.start_line == 5
+    assert c.metadata.end_line == 6
+    assert c.metadata.extra["tags"] == ["ir", "bm25", "retrieval"]
+    assert c.metadata.extra["title"] == "BM25 Notes"
+
+    bullet_md = (
+        "---\n"
+        "tags:\n"
+        "  - Python\n"
+        "  - '#SQLite'\n"
+        "---\n"
+        "First body line.\n"
+    )
+    bullet_chunks = parser.parse_text(
+        bullet_md, doc_path="fm_bullet.md", doc_type=DocType.MARKDOWN
+    )
+    assert len(bullet_chunks) == 1
+    assert bullet_chunks[0].metadata.start_line == 6
+    assert bullet_chunks[0].metadata.extra["tags"] == ["python", "sqlite"]

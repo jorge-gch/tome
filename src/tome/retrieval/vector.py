@@ -20,6 +20,7 @@ class VectorRetriever:
         top_k: int = 50,
         doc_type: DocType | None = None,
         path_prefix: str | None = None,
+        tag: str | None = None,
     ) -> list[tuple[Chunk, float]]:
         """Encode ``query`` and return top-k chunks ordered by descending cosine similarity."""
         if not query.strip() or top_k < 1:
@@ -31,4 +32,5 @@ class VectorRetriever:
             top_k=top_k,
             doc_type=doc_type,
             path_prefix=path_prefix,
+            tag=tag,
         )

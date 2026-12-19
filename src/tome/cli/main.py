@@ -392,6 +392,10 @@ def search_command(
         str | None,
         typer.Option("--path", "-p", help="Filter by document path prefix."),
     ] = None,
+    tag: Annotated[
+        str | None,
+        typer.Option("--tag", help="Filter by Markdown frontmatter tag."),
+    ] = None,
     show_scores: Annotated[
         bool,
         typer.Option("--show-scores", help="Show per-stage scores on each result panel."),
@@ -451,6 +455,7 @@ def search_command(
                 top_k=top_k,
                 doc_type=doc_type,
                 path_prefix=path_prefix,
+                tag=tag,
             )
     except ValueError as exc:
         console.print(f"[red]Error:[/red] {escape(str(exc))}")
@@ -767,6 +772,10 @@ def ask_command(
         str | None,
         typer.Option("--path", "-p", help="Filter by document path prefix."),
     ] = None,
+    tag: Annotated[
+        str | None,
+        typer.Option("--tag", help="Filter by Markdown frontmatter tag."),
+    ] = None,
     model: Annotated[
         str | None,
         typer.Option("--model", help="Ollama model override."),
@@ -824,6 +833,7 @@ def ask_command(
                 top_k=top_k,
                 doc_type=doc_type,
                 path_prefix=path_prefix,
+                tag=tag,
             )
     except ValueError as exc:
         console.print(f"[red]Error:[/red] {escape(str(exc))}")
@@ -891,6 +901,182 @@ def ask_command(
             console.print(f"  {idx}. {format_citation(result.chunk)}", markup=False)
 
     _render_latency_footer(metrics, effective_mode, len(results))
+
+
+@app.command("shell")
+def shell_command(
+    mode: Annotated[
+        SearchMode,
+        typer.Option("--mode", "-m", help="Initial search mode."),
+    ] = SearchMode.HYBRID_RERANK,
+    top_k: Annotated[
+        int,
+        typer.Option("--top-k", "-k", min=1, help="Initial maximum number of results."),
+    ] = 5,
+    doc_type: Annotated[
+        DocType | None,
+        typer.Option("--type", "-t", help="Initial type filter."),
+    ] = None,
+    path_prefix: Annotated[
+        str | None,
+        typer.Option("--path", "-p", help="Initial path prefix filter."),
+    ] = None,
+    tag: Annotated[
+        str | None,
+        typer.Option("--tag", help="Initial Markdown frontmatter tag filter."),
+    ] = None,
+    show_scores: Annotated[
+        bool,
+        typer.Option("--show-scores", help="Show per-stage scores on results."),
+    ] = False,
+    no_rerank: Annotated[
+        bool,
+        typer.Option("--no-rerank", help="Start with hybrid mode instead of reranking."),
+    ] = False,
+    db: Annotated[
+        Path | None,
+        typer.Option("--db", help="Custom SQLite index file path."),
+    ] = None,
+) -> None:
+    """Start an interactive search REPL keeping ONNX models warm in memory."""
+    from tome.cli.shell import TomeShell
+
+    config = _resolve_config(db)
+    _require_db(config)
+
+    effective_mode = (
+        SearchMode.HYBRID if (no_rerank and mode is SearchMode.HYBRID_RERANK) else mode
+    )
+    embedder = build_embedder(config)
+    reranker = build_reranker(config)
+    synthesizer = build_synthesizer(config)
+
+    try:
+        with HybridDatabase(
+            db_path=config.db_path,
+            embedding_dim=embedder.dimension,
+            embedding_model=config.embedding_model,
+        ) as database:
+            engine = HybridSearchEngine(
+                db=database,
+                embedder=embedder,
+                config=config,
+                reranker=reranker,
+            )
+            shell = TomeShell(
+                db=database,
+                engine=engine,
+                synthesizer=synthesizer,
+                config=config,
+                console=console,
+                mode=effective_mode,
+                top_k=top_k,
+                doc_type=doc_type,
+                path_prefix=path_prefix,
+                tag=tag,
+                show_scores=show_scores,
+            )
+            shell.run()
+    except ValueError as exc:
+        console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+
+@app.command("watch")
+def watch_command(
+    path: Annotated[Path, typer.Argument(help="Root directory to watch for changes.")],
+    interval: Annotated[
+        float,
+        typer.Option("--interval", min=0.1, help="Debounce / polling interval in seconds."),
+    ] = 1.0,
+    db: Annotated[
+        Path | None,
+        typer.Option("--db", help="Custom SQLite index file path."),
+    ] = None,
+) -> None:
+    """Watch a directory and incrementally re-index files as they change."""
+    from datetime import datetime
+
+    from tome.storage.indexer import IndexStats
+    from tome.watch import DirectoryWatcher
+
+    target = path.expanduser()
+    if not target.is_dir():
+        console.print(f"[red]Error:[/red] Path is not a valid directory: {escape(str(target))}")
+        raise typer.Exit(code=1)
+
+    config = _resolve_config(db)
+    embedder = build_embedder(config)
+
+    def on_indexed(stats: IndexStats) -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        console.print(
+            f"[dim][{ts}][/dim] "
+            f"+{stats.indexed_new} new · ~{stats.reindexed_modified} mod · "
+            f"-{stats.deleted} del · {stats.chunks_written} chunks · "
+            f"{len(stats.failed_files)} err"
+        )
+        for rel_path, err_msg in stats.failed_files:
+            console.print(f"[yellow]Warning:[/yellow] {escape(rel_path)}: {escape(err_msg)}")
+
+    console.print(
+        f"[bold cyan]Watching[/bold cyan] {escape(str(target.resolve()))} "
+        f"(interval={interval:.1f}s). Press Ctrl-C to stop."
+    )
+    try:
+        with HybridDatabase(
+            db_path=config.db_path,
+            embedding_dim=embedder.dimension,
+            embedding_model=config.embedding_model,
+        ) as database:
+            indexer = IncrementalIndexer(db=database, embedder=embedder, config=config)
+            watcher = DirectoryWatcher(
+                root=target,
+                indexer=indexer,
+                interval_s=interval,
+                on_indexed=on_indexed,
+            )
+            watcher.run()
+    except ValueError as exc:
+        console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+    console.print("Stopped watching.")
+
+
+@app.command("mcp")
+def mcp_command(
+    db: Annotated[
+        Path | None,
+        typer.Option("--db", help="Custom SQLite index file path."),
+    ] = None,
+) -> None:
+    """Start a local MCP (Model Context Protocol) JSON-RPC 2.0 server over stdio."""
+    from tome.mcp.server import TomeMcpServer
+
+    config = _resolve_config(db)
+    _require_db(config)
+
+    embedder = build_embedder(config)
+    reranker = build_reranker(config)
+    synthesizer = build_synthesizer(config)
+
+    try:
+        with HybridDatabase(
+            db_path=config.db_path,
+            embedding_dim=embedder.dimension,
+            embedding_model=config.embedding_model,
+        ) as database:
+            engine = HybridSearchEngine(
+                db=database,
+                embedder=embedder,
+                config=config,
+                reranker=reranker,
+            )
+            server = TomeMcpServer(db=database, engine=engine, synthesizer=synthesizer)
+            server.serve()
+    except ValueError as exc:
+        console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
 
 
 if __name__ == "__main__":

@@ -320,3 +320,44 @@ def test_bm25_backfill_metadata_search_and_vector_selective_filters(
         assert [c.chunk_id for c, _ in code_hits] == ["only_beta::0"]
         prefix_hits = vec_retriever.search("alpha", top_k=5, path_prefix="code/")
         assert [c.chunk_id for c, _ in prefix_hits] == ["only_beta::0"]
+
+
+def test_tag_filtering_across_all_retrieval_modes(
+    tmp_path: Path,
+    make_embedder: Callable[[int], EmbedderProtocol],
+    make_reranker: Callable[[bool], RerankerProtocol],
+) -> None:
+    pytest.importorskip("sqlite_vec")
+
+    embedder = make_embedder(8)
+    reranker = make_reranker(True)
+    cfg = TomeConfig(db_path=tmp_path / "tags.db", embedding_dim=8)
+
+    with HybridDatabase(db_path=cfg.db_path, embedding_dim=8) as db:
+        q_vec = embedder.embed_query("ranking algorithm")
+        # 60 untagged distractors identical to query vector
+        for i in range(60):
+            d = Chunk(
+                chunk_id=f"untagged::{i}",
+                doc_path=f"notes/u_{i}.md",
+                doc_type=DocType.MARKDOWN,
+                content=f"ranking algorithm distractor {i}",
+            )
+            db.upsert_document(d.doc_path, d.content_hash, d.doc_type, [d], [q_vec])
+
+        target = Chunk(
+            chunk_id="tagged::0",
+            doc_path="notes/special.md",
+            doc_type=DocType.MARKDOWN,
+            content="ranking algorithm deep dive",
+            metadata=ChunkMetadata(extra={"tags": ["ir", "exam"]}),
+        )
+        db.upsert_document(target.doc_path, target.content_hash, target.doc_type, [target], [q_vec])
+
+        engine = HybridSearchEngine(db=db, embedder=embedder, config=cfg, reranker=reranker)
+        for mode in SearchMode:
+            hits, _ = engine.search("ranking algorithm", mode=mode, top_k=5, tag="#IR")
+            assert [h.chunk.chunk_id for h in hits] == ["tagged::0"], f"failed for {mode}"
+
+            empty, _ = engine.search("ranking algorithm", mode=mode, top_k=5, tag="missing")
+            assert empty == []

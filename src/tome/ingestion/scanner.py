@@ -9,13 +9,25 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from tome.formats import SUPPORTED_EXTENSIONS
+from tome.ingestion.ignore import IGNORE_FILENAMES, IgnoreMatcher
 
 DEFAULT_IGNORED_DIRS: frozenset[str] = frozenset(
     {
         ".git",
         "node_modules",
         ".venv",
+        "venv",
         "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".tox",
+        ".nox",
+        "dist",
+        "build",
+        ".next",
+        "target",
+        ".tome",
     }
 )
 
@@ -60,9 +72,11 @@ class DirectoryScanner:
         self,
         ignored_dirs: frozenset[str] = DEFAULT_IGNORED_DIRS,
         supported_extensions: frozenset[str] = DEFAULT_SUPPORTED_EXTENSIONS,
+        respect_gitignore: bool = True,
     ) -> None:
         self.ignored_dirs = ignored_dirs
         self.supported_extensions = frozenset(ext.lower() for ext in supported_extensions)
+        self.respect_gitignore = respect_gitignore
 
     def scan(
         self,
@@ -84,6 +98,7 @@ class DirectoryScanner:
         discovered: dict[str, ScannedFile] = {}
         skipped_errors: list[tuple[str, str]] = []
         errored_rel_paths: set[str] = set()
+        ignore_matcher = IgnoreMatcher() if self.respect_gitignore else None
 
         def on_walk_error(exc: OSError) -> None:
             raw_path = Path(exc.filename) if exc.filename else root_resolved
@@ -94,15 +109,38 @@ class DirectoryScanner:
             skipped_errors.append((rel, str(exc)))
 
         for current_dir, dirnames, filenames in os.walk(root_resolved, onerror=on_walk_error):
-            # Prune ignored directories in place so os.walk never descends into them.
-            dirnames[:] = sorted(d for d in dirnames if d not in self.ignored_dirs)
             current_path = Path(current_dir)
+            dir_rel = (
+                ""
+                if current_path == root_resolved
+                else current_path.relative_to(root_resolved).as_posix()
+            )
+
+            if ignore_matcher is not None:
+                for ignore_name in IGNORE_FILENAMES:
+                    ignore_file = current_path / ignore_name
+                    if ignore_file.is_file():
+                        ignore_matcher.add_file(ignore_file, base_rel=dir_rel)
+
+            # Prune ignored directories in place so os.walk never descends into them.
+            kept_dirs: list[str] = []
+            for dirname in sorted(dirnames):
+                if dirname in self.ignored_dirs:
+                    continue
+                if ignore_matcher is not None:
+                    child_rel = f"{dir_rel}/{dirname}" if dir_rel else dirname
+                    if ignore_matcher.is_ignored(child_rel, is_dir=True):
+                        continue
+                kept_dirs.append(dirname)
+            dirnames[:] = kept_dirs
 
             for filename in sorted(filenames):
                 file_path = current_path / filename
                 if file_path.suffix.lower() not in self.supported_extensions:
                     continue
                 rel_path = file_path.relative_to(root_resolved).as_posix()
+                if ignore_matcher is not None and ignore_matcher.is_ignored(rel_path, is_dir=False):
+                    continue
                 try:
                     if file_path.is_symlink() and not file_path.exists():
                         skipped_errors.append((rel_path, "Broken symbolic link"))

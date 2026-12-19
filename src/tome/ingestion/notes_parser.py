@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from tome.ingestion.base import BaseParser, is_binary_file, make_chunk_id, split_lines_with_overlap
 from tome.models import Chunk, ChunkMetadata, DocType
@@ -51,6 +51,76 @@ _BEGIN_ENV_RE = re.compile(r"\\begin\{([a-zA-Z]+\*?)\}")
 _END_ENV_RE = re.compile(r"\\end\{([a-zA-Z]+\*?)\}")
 
 
+def _normalize_tag(raw: str) -> str:
+    return raw.strip().strip("'\"").lstrip("#").strip().lower()
+
+
+def _extract_yaml_frontmatter(lines: list[str]) -> tuple[dict[str, Any], list[str], int]:
+    """Parse minimal flat YAML frontmatter from Markdown without external dependencies.
+
+    Returns ``(frontmatter_dict, normalized_tags, body_start_idx)`` where
+    ``body_start_idx`` is the 0-based index of the first body line after closing ``---``.
+    """
+    if not lines or lines[0].strip() != "---":
+        return {}, [], 0
+
+    closing_idx: int | None = None
+    for idx in range(1, len(lines)):
+        marker = lines[idx].strip()
+        if marker in {"---", "..."}:
+            closing_idx = idx
+            break
+    if closing_idx is None:
+        return {}, [], 0
+
+    frontmatter: dict[str, Any] = {}
+    tags: list[str] = []
+    seen_tags: set[str] = set()
+
+    def add_tag(raw: str) -> None:
+        norm = _normalize_tag(raw)
+        if norm and norm not in seen_tags:
+            seen_tags.add(norm)
+            tags.append(norm)
+
+    in_tags_list = False
+    for raw_line in lines[1:closing_idx]:
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        if in_tags_list and stripped.startswith("-"):
+            item = stripped[1:].strip()
+            if item:
+                add_tag(item)
+            continue
+
+        in_tags_list = False
+        if ":" not in raw_line:
+            continue
+
+        key, val = raw_line.split(":", 1)
+        clean_key = key.strip().lower()
+        clean_val = val.strip()
+
+        if clean_key == "tags":
+            if not clean_val:
+                in_tags_list = True
+            elif clean_val.startswith("[") and clean_val.endswith("]"):
+                inner = clean_val[1:-1].strip()
+                if inner:
+                    for part in inner.split(","):
+                        add_tag(part)
+            else:
+                for part in clean_val.split(","):
+                    add_tag(part)
+            frontmatter["tags"] = list(tags)
+        elif clean_val:
+            frontmatter[clean_key] = clean_val.strip("'\"")
+
+    return frontmatter, tags, closing_idx + 1
+
+
 @dataclass(frozen=True, slots=True)
 class _Block:
     lines: tuple[str, ...]
@@ -93,16 +163,42 @@ class NotesParser(BaseParser):
             return []
 
         lines = text.splitlines()
-        sections = self._extract_sections(lines=lines, doc_type=doc_type)
-        return self._pack_sections(sections=sections, doc_path=doc_path, doc_type=doc_type)
+        extra_meta: dict[str, Any] = {}
+        start_offset = 0
 
-    def _extract_sections(self, lines: list[str], doc_type: DocType) -> list[_Section]:
+        if doc_type is DocType.MARKDOWN:
+            frontmatter, tags, start_offset = _extract_yaml_frontmatter(lines)
+            if tags:
+                extra_meta["tags"] = tags
+            title = frontmatter.get("title")
+            if isinstance(title, str) and title.strip():
+                extra_meta["title"] = title.strip()
+
+        body_lines = lines[start_offset:]
+        sections = self._extract_sections(
+            lines=body_lines,
+            doc_type=doc_type,
+            start_line_offset=start_offset,
+        )
+        return self._pack_sections(
+            sections=sections,
+            doc_path=doc_path,
+            doc_type=doc_type,
+            extra_meta=extra_meta,
+        )
+
+    def _extract_sections(
+        self,
+        lines: list[str],
+        doc_type: DocType,
+        start_line_offset: int = 0,
+    ) -> list[_Section]:
         sections: list[_Section] = []
         heading_stack: list[tuple[int, str]] = []
         current_section = _Section(section_path=(), blocks=[])
 
         para_lines: list[str] = []
-        para_start = 1
+        para_start = start_line_offset + 1
 
         # State machine variables for atomic blocks
         state: str = "normal"  # normal | fence | math_dollar | math_bracket | latex_env
@@ -110,7 +206,7 @@ class NotesParser(BaseParser):
         env_name: str = ""
         env_depth: int = 0
         atomic_lines: list[str] = []
-        atomic_start = 1
+        atomic_start = start_line_offset + 1
 
         def flush_paragraph(end_line: int) -> None:
             nonlocal para_lines
@@ -139,7 +235,7 @@ class NotesParser(BaseParser):
                 )
                 atomic_lines = []
 
-        for line_no, line in enumerate(lines, start=1):
+        for line_no, line in enumerate(lines, start=start_line_offset + 1):
             stripped = line.strip()
 
             if state == "fence":
@@ -271,7 +367,7 @@ class NotesParser(BaseParser):
             para_lines.append(line)
 
         # Flush any trailing state
-        total_lines = len(lines)
+        total_lines = start_line_offset + len(lines)
         if state != "normal":
             flush_atomic(total_lines)
         else:
@@ -302,9 +398,11 @@ class NotesParser(BaseParser):
         sections: list[_Section],
         doc_path: str,
         doc_type: DocType,
+        extra_meta: dict[str, Any] | None = None,
     ) -> list[Chunk]:
         chunks: list[Chunk] = []
         chunk_idx = 0
+        base_extra = dict(extra_meta) if extra_meta else {}
 
         def emit(
             content: str, start_line: int, end_line: int, section_path: tuple[str, ...]
@@ -323,6 +421,7 @@ class NotesParser(BaseParser):
                         start_line=start_line,
                         end_line=end_line,
                         section_path=section_path,
+                        extra=dict(base_extra),
                     ),
                 )
             )

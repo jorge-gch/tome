@@ -58,6 +58,7 @@ class HybridSearchEngine:
         top_k: int | None = None,
         doc_type: DocType | None = None,
         path_prefix: str | None = None,
+        tag: str | None = None,
     ) -> tuple[list[SearchResult], SearchMetrics]:
         """Run retrieval in the requested mode and return ranked results plus stage latencies."""
         resolved_mode = mode if isinstance(mode, SearchMode) else SearchMode(mode)
@@ -76,7 +77,11 @@ class HybridSearchEngine:
         if resolved_mode is SearchMode.BM25:
             t0 = time.perf_counter()
             bm25_hits = self.bm25.search(
-                query=query, top_k=limit, doc_type=doc_type, path_prefix=path_prefix
+                query=query,
+                top_k=limit,
+                doc_type=doc_type,
+                path_prefix=path_prefix,
+                tag=tag,
             )
             bm25_ms = (time.perf_counter() - t0) * 1000.0
             results = [
@@ -86,7 +91,11 @@ class HybridSearchEngine:
         elif resolved_mode is SearchMode.VECTOR:
             t0 = time.perf_counter()
             vector_hits = self.vector.search(
-                query=query, top_k=limit, doc_type=doc_type, path_prefix=path_prefix
+                query=query,
+                top_k=limit,
+                doc_type=doc_type,
+                path_prefix=path_prefix,
+                tag=tag,
             )
             vector_ms = (time.perf_counter() - t0) * 1000.0
             results = [
@@ -100,6 +109,7 @@ class HybridSearchEngine:
                 top_k=max(self.config.bm25_top_k, limit),
                 doc_type=doc_type,
                 path_prefix=path_prefix,
+                tag=tag,
             )
             bm25_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -109,6 +119,7 @@ class HybridSearchEngine:
                 top_k=max(self.config.vector_top_k, limit),
                 doc_type=doc_type,
                 path_prefix=path_prefix,
+                tag=tag,
             )
             vector_ms = (time.perf_counter() - t0) * 1000.0
 
