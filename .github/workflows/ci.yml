@@ -31,5 +31,8 @@ jobs:
       - name: Lint with ruff
         run: ruff check src tests
 
+      - name: Type check with mypy
+        run: mypy src tests
+
       - name: Run pytest suite
-        run: pytest -v
+        run: pytest -v --cov=tome --cov-report=term-missing

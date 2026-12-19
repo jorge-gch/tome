@@ -10,10 +10,11 @@ import pytest
 
 from tome.config import TomeConfig
 from tome.models import Chunk, ChunkMetadata, DocType, SearchResult
-from tome.retrieval.bm25 import sanitize_bm25_query
+from tome.retrieval.bm25 import BM25Retriever, sanitize_bm25_query
 from tome.retrieval.engine import HybridSearchEngine, SearchMode
 from tome.retrieval.fusion import reciprocal_rank_fusion
 from tome.retrieval.reranker import CrossEncoderReranker, RerankerProtocol
+from tome.retrieval.vector import VectorRetriever
 from tome.storage.database import HybridDatabase
 from tome.storage.embedder import EmbedderProtocol
 
@@ -236,3 +237,86 @@ def test_hybrid_search_engine_all_four_modes_and_filters(
         notes_only, _ = engine.search("vectorial", mode=SearchMode.HYBRID, path_prefix="notes/")
         assert notes_only
         assert all(r.chunk.doc_path.startswith("notes/") for r in notes_only)
+
+
+def test_bm25_backfill_metadata_search_and_vector_selective_filters(
+    tmp_path: Path,
+    make_embedder: Callable[[int], EmbedderProtocol],
+) -> None:
+    pytest.importorskip("sqlite_vec")
+
+    embedder = make_embedder(8)
+    db_path = tmp_path / "ir_stage2.db"
+    with HybridDatabase(db_path=db_path, embedding_dim=8) as db:
+        docs = [
+            Chunk(
+                chunk_id="both::0",
+                doc_path="notes/both.md",
+                doc_type=DocType.MARKDOWN,
+                content="alpha beta complete match",
+                metadata=ChunkMetadata(section_path=("Guide", "Complete")),
+            ),
+            Chunk(
+                chunk_id="only_alpha::0",
+                doc_path="notes/partial_a.md",
+                doc_type=DocType.MARKDOWN,
+                content="alpha standalone note",
+                metadata=ChunkMetadata(section_path=("Special Heading", "Alpha")),
+            ),
+            Chunk(
+                chunk_id="only_beta::0",
+                doc_path="code/custom_beta.py",
+                doc_type=DocType.CODE,
+                content="return 42",
+                metadata=ChunkMetadata(symbol_name="compute_gamma_score"),
+            ),
+        ]
+        for c in docs:
+            db.upsert_document(
+                doc_path=c.doc_path,
+                file_hash=c.content_hash,
+                doc_type=c.doc_type,
+                chunks=[c],
+                embeddings=embedder.embed_documents([c.content]),
+            )
+
+        bm25 = BM25Retriever(db=db, fallback_to_or=True)
+        hits = bm25.search("alpha beta", top_k=5)
+        ids = [c.chunk_id for c, _ in hits]
+        assert ids[0] == "both::0"
+        assert "only_alpha::0" in ids
+        assert len(ids) == len(set(ids))
+
+        # Metadata-only queries match symbol_name, section_path, and doc_path
+        assert [c.chunk_id for c, _ in bm25.search("compute_gamma_score", top_k=5)] == [
+            "only_beta::0"
+        ]
+        assert [c.chunk_id for c, _ in bm25.search("Special Heading", top_k=5)] == [
+            "only_alpha::0"
+        ]
+        assert [c.chunk_id for c, _ in bm25.search("custom_beta", top_k=5)] == [
+            "only_beta::0"
+        ]
+
+        # Add 60 markdown distractors closer to query to verify VectorRetriever filtering
+        query_vec = embedder.embed_query("alpha")
+        for i in range(60):
+            d = Chunk(
+                chunk_id=f"dist::{i}",
+                doc_path=f"notes/dist_{i}.md",
+                doc_type=DocType.MARKDOWN,
+                content=f"alpha distractor {i}",
+            )
+            db.upsert_document(
+                doc_path=d.doc_path,
+                file_hash=d.content_hash,
+                doc_type=DocType.MARKDOWN,
+                chunks=[d],
+                embeddings=[query_vec],
+            )
+
+        vec_retriever = VectorRetriever(db=db, embedder=embedder)
+        code_hits = vec_retriever.search("alpha", top_k=5, doc_type=DocType.CODE)
+        assert [c.chunk_id for c, _ in code_hits] == ["only_beta::0"]
+        prefix_hits = vec_retriever.search("alpha", top_k=5, path_prefix="code/")
+        assert [c.chunk_id for c, _ in prefix_hits] == ["only_beta::0"]

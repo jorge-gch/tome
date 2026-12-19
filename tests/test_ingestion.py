@@ -292,3 +292,45 @@ def test_code_parser_multilanguage_js_ts_cpp_sql() -> None:
     assert sql_by_name.get("docs_fts") == "table"
     assert sql_by_name.get("active_docs") == "view"
     assert sql_by_name.get("docs_ai") == "trigger"
+
+
+def test_scanner_mtime_size_fast_path_and_verify_hashes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tome.ingestion import scanner as scanner_mod
+
+    note = tmp_path / "cached.md"
+    note.write_text("# Cached\n\nInitial content.\n", encoding="utf-8")
+
+    hash_calls = 0
+    real_hash = scanner_mod.compute_file_sha256
+
+    def counting_hash(path: Path, buffer_size: int = 65_536) -> str:
+        nonlocal hash_calls
+        hash_calls += 1
+        return real_hash(path, buffer_size=buffer_size)
+
+    monkeypatch.setattr(scanner_mod, "compute_file_sha256", counting_hash)
+
+    scanner = DirectoryScanner()
+    first = scanner.scan(tmp_path)
+    assert hash_calls == 1
+    assert len(first.new_files) == 1
+    entry = first.new_files[0]
+    assert entry.mtime_ns is not None
+    assert entry.size_bytes is not None
+
+    known_stats = {entry.relative_path: (entry.sha256, entry.mtime_ns, entry.size_bytes)}
+
+    # Unchanged mtime_ns and size_bytes skip SHA-256 computation completely.
+    hash_calls = 0
+    second = scanner.scan(tmp_path, known_stats=known_stats, verify_hashes=False)
+    assert hash_calls == 0
+    assert second.unchanged_paths == ("cached.md",)
+
+    # verify_hashes=True forces full SHA-256 re-hashing even when stat matches.
+    hash_calls = 0
+    third = scanner.scan(tmp_path, known_stats=known_stats, verify_hashes=True)
+    assert hash_calls == 1
+    assert third.unchanged_paths == ("cached.md",)

@@ -8,6 +8,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from tome.formats import SUPPORTED_EXTENSIONS
+
 DEFAULT_IGNORED_DIRS: frozenset[str] = frozenset(
     {
         ".git",
@@ -17,18 +19,7 @@ DEFAULT_IGNORED_DIRS: frozenset[str] = frozenset(
     }
 )
 
-DEFAULT_SUPPORTED_EXTENSIONS: frozenset[str] = frozenset(
-    {
-        ".py",
-        ".js",
-        ".ts",
-        ".cpp",
-        ".sql",
-        ".md",
-        ".tex",
-        ".pdf",
-    }
-)
+DEFAULT_SUPPORTED_EXTENSIONS: frozenset[str] = SUPPORTED_EXTENSIONS
 
 
 def compute_file_sha256(path: Path, buffer_size: int = 65_536) -> str:
@@ -47,6 +38,8 @@ class ScannedFile:
     path: Path
     relative_path: str
     sha256: str
+    mtime_ns: int | None = None
+    size_bytes: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,13 +68,19 @@ class DirectoryScanner:
         self,
         root: Path,
         known_hashes: Mapping[str, str] | None = None,
+        known_stats: Mapping[str, tuple[str, int | None, int | None]] | None = None,
+        verify_hashes: bool = False,
     ) -> ScanResult:
-        """Scan ``root`` and classify files against ``known_hashes`` (POSIX relative paths)."""
+        """Scan ``root`` and classify files against known hashes or ``(hash, mtime_ns, size)``."""
         root_resolved = root.resolve()
         if not root_resolved.is_dir():
             raise FileNotFoundError(f"Scan root does not exist or is not a directory: {root}")
 
-        previous = known_hashes or {}
+        if known_stats is not None:
+            previous: dict[str, str] = {path: entry[0] for path, entry in known_stats.items()}
+        else:
+            previous = dict(known_hashes or {})
+
         discovered: dict[str, ScannedFile] = {}
         skipped_errors: list[tuple[str, str]] = []
         errored_rel_paths: set[str] = set()
@@ -109,7 +108,22 @@ class DirectoryScanner:
                         skipped_errors.append((rel_path, "Broken symbolic link"))
                         errored_rel_paths.add(rel_path)
                         continue
-                    file_hash = compute_file_sha256(file_path)
+                    st = file_path.stat()
+                    file_hash: str | None = None
+                    if known_stats is not None and not verify_hashes:
+                        stat_entry = known_stats.get(rel_path)
+                        if stat_entry is not None:
+                            prev_hash, prev_mtime, prev_size = stat_entry
+                            if (
+                                prev_mtime is not None
+                                and prev_size is not None
+                                and st.st_mtime_ns == prev_mtime
+                                and st.st_size == prev_size
+                                and os.access(file_path, os.R_OK)
+                            ):
+                                file_hash = prev_hash
+                    if file_hash is None:
+                        file_hash = compute_file_sha256(file_path)
                 except OSError as exc:
                     skipped_errors.append((rel_path, str(exc)))
                     errored_rel_paths.add(rel_path)
@@ -118,6 +132,8 @@ class DirectoryScanner:
                     path=file_path,
                     relative_path=rel_path,
                     sha256=file_hash,
+                    mtime_ns=st.st_mtime_ns,
+                    size_bytes=st.st_size,
                 )
 
         new_files: list[ScannedFile] = []

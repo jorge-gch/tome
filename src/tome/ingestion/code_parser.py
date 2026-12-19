@@ -7,16 +7,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
 
+from tome.formats import CODE_EXTENSION_TO_LANGUAGE
 from tome.ingestion.base import BaseParser, is_binary_file, make_chunk_id, split_lines_with_overlap
 from tome.models import Chunk, ChunkMetadata, DocType
 
-EXTENSION_TO_LANGUAGE: dict[str, str] = {
-    ".py": "python",
-    ".js": "javascript",
-    ".ts": "typescript",
-    ".cpp": "cpp",
-    ".sql": "sql",
-}
+EXTENSION_TO_LANGUAGE: dict[str, str] = CODE_EXTENSION_TO_LANGUAGE
 
 CLASS_NODE_TYPES: dict[str, frozenset[str]] = {
     "python": frozenset({"class_definition"}),

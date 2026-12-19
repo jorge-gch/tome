@@ -23,6 +23,7 @@ from rich.table import Table
 from rich.text import Text
 
 from tome.config import TomeConfig
+from tome.formats import EXTENSION_TO_LEXER
 from tome.generation.synthesizer import (
     OllamaError,
     OllamaSynthesizer,
@@ -41,14 +42,6 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 console = Console()
-
-_EXT_TO_LEXER: dict[str, str] = {
-    ".py": "python",
-    ".js": "javascript",
-    ".ts": "typescript",
-    ".cpp": "cpp",
-    ".sql": "sql",
-}
 
 
 def build_embedder(config: TomeConfig) -> EmbedderProtocol:
@@ -121,7 +114,7 @@ def _format_scores(result: SearchResult) -> str:
 
 def _render_chunk_body(chunk: Chunk) -> Syntax | Text:
     if chunk.doc_type is DocType.CODE:
-        lexer = chunk.metadata.language or _EXT_TO_LEXER.get(
+        lexer = chunk.metadata.language or EXTENSION_TO_LEXER.get(
             Path(chunk.doc_path).suffix.lower(), "text"
         )
         return Syntax(
