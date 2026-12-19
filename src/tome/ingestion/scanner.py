@@ -57,6 +57,7 @@ class ScanResult:
     modified_files: tuple[ScannedFile, ...]
     deleted_paths: tuple[str, ...]
     unchanged_paths: tuple[str, ...]
+    skipped_errors: tuple[tuple[str, str], ...] = ()
 
 
 class DirectoryScanner:
@@ -82,8 +83,18 @@ class DirectoryScanner:
 
         previous = known_hashes or {}
         discovered: dict[str, ScannedFile] = {}
+        skipped_errors: list[tuple[str, str]] = []
+        errored_rel_paths: set[str] = set()
 
-        for current_dir, dirnames, filenames in os.walk(root_resolved):
+        def on_walk_error(exc: OSError) -> None:
+            raw_path = Path(exc.filename) if exc.filename else root_resolved
+            try:
+                rel = raw_path.relative_to(root_resolved).as_posix()
+            except ValueError:
+                rel = raw_path.as_posix()
+            skipped_errors.append((rel, str(exc)))
+
+        for current_dir, dirnames, filenames in os.walk(root_resolved, onerror=on_walk_error):
             # Prune ignored directories in place so os.walk never descends into them.
             dirnames[:] = sorted(d for d in dirnames if d not in self.ignored_dirs)
             current_path = Path(current_dir)
@@ -93,7 +104,16 @@ class DirectoryScanner:
                 if file_path.suffix.lower() not in self.supported_extensions:
                     continue
                 rel_path = file_path.relative_to(root_resolved).as_posix()
-                file_hash = compute_file_sha256(file_path)
+                try:
+                    if file_path.is_symlink() and not file_path.exists():
+                        skipped_errors.append((rel_path, "Broken symbolic link"))
+                        errored_rel_paths.add(rel_path)
+                        continue
+                    file_hash = compute_file_sha256(file_path)
+                except OSError as exc:
+                    skipped_errors.append((rel_path, str(exc)))
+                    errored_rel_paths.add(rel_path)
+                    continue
                 discovered[rel_path] = ScannedFile(
                     path=file_path,
                     relative_path=rel_path,
@@ -114,11 +134,14 @@ class DirectoryScanner:
             else:
                 unchanged_paths.append(rel_path)
 
-        deleted_paths = sorted(path for path in previous if path not in discovered)
+        deleted_paths = sorted(
+            path for path in previous if path not in discovered and path not in errored_rel_paths
+        )
 
         return ScanResult(
             new_files=tuple(new_files),
             modified_files=tuple(modified_files),
             deleted_paths=tuple(deleted_paths),
             unchanged_paths=tuple(unchanged_paths),
+            skipped_errors=tuple(skipped_errors),
         )

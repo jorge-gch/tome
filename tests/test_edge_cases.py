@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import math
-from collections.abc import Sequence
+import os
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -12,35 +12,16 @@ from tome.config import TomeConfig
 from tome.models import Chunk, DocType
 from tome.retrieval.engine import HybridSearchEngine, SearchMode
 from tome.storage.database import HybridDatabase
+from tome.storage.embedder import EmbedderProtocol
 from tome.storage.indexer import IncrementalIndexer
 
 
-class _EdgeEmbedder:
-    def __init__(self, dim: int = 8) -> None:
-        self._dim = dim
-
-    @property
-    def dimension(self) -> int:
-        return self._dim
-
-    def _encode(self, text: str) -> list[float]:
-        vec = [0.0] * self._dim
-        for token in text.lower().split():
-            bucket = sum(ord(ch) for ch in token) % self._dim
-            vec[bucket] += 1.0
-        norm = math.sqrt(sum(v * v for v in vec)) or 1.0
-        return [v / norm for v in vec]
-
-    def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
-        return [self._encode(text) for text in texts]
-
-    def embed_query(self, query: str) -> list[float]:
-        return self._encode(query)
-
-
-def test_bm25_and_hybrid_survive_code_math_and_malformed_queries(tmp_path: Path) -> None:
+def test_bm25_and_hybrid_survive_code_math_and_malformed_queries(
+    tmp_path: Path,
+    make_embedder: Callable[[int], EmbedderProtocol],
+) -> None:
     db_path = tmp_path / "queries.db"
-    embedder = _EdgeEmbedder(dim=8)
+    embedder = make_embedder(8)
     cfg = TomeConfig(db_path=db_path, embedding_dim=8, enable_rerank=False)
 
     with HybridDatabase(db_path=db_path, embedding_dim=8) as db:
@@ -106,7 +87,10 @@ def test_bm25_and_hybrid_survive_code_math_and_malformed_queries(tmp_path: Path)
         assert len(res_fewer) == 1
 
 
-def test_indexer_handles_empty_dirs_zero_bytes_binary_and_scanned_pdfs(tmp_path: Path) -> None:
+def test_indexer_handles_empty_dirs_zero_bytes_binary_and_scanned_pdfs(
+    tmp_path: Path,
+    make_embedder: Callable[[int], EmbedderProtocol],
+) -> None:
     pymupdf = pytest.importorskip("pymupdf")
 
     empty_dir = tmp_path / "empty_dir"
@@ -133,7 +117,7 @@ def test_indexer_handles_empty_dirs_zero_bytes_binary_and_scanned_pdfs(tmp_path:
     (corpus / "valid.md").write_text("# Valid\n\nContenido útil indexable.\n", encoding="utf-8")
 
     db_path = tmp_path / "tricky.db"
-    embedder = _EdgeEmbedder(dim=8)
+    embedder = make_embedder(8)
     cfg = TomeConfig(db_path=db_path, embedding_dim=8)
 
     with HybridDatabase(db_path=db_path, embedding_dim=8) as db:
@@ -157,3 +141,51 @@ def test_indexer_handles_empty_dirs_zero_bytes_binary_and_scanned_pdfs(tmp_path:
         stats2 = indexer.index_directory(corpus)
         assert stats2.skipped_unchanged == 7
         assert [name for name, _ in stats2.failed_files] == ["corrupt.pdf"]
+
+
+def test_scanner_and_indexer_survive_broken_symlink_and_unreadable_file(
+    tmp_path: Path,
+    make_embedder: Callable[[int], EmbedderProtocol],
+) -> None:
+    pytest.importorskip("sqlite_vec")
+
+    corpus = tmp_path / "io_errors"
+    corpus.mkdir()
+    healthy = corpus / "healthy.md"
+    healthy.write_text("# Healthy\n\nContenido accesible.\n", encoding="utf-8")
+
+    db_path = tmp_path / "io_errors.db"
+    embedder = make_embedder(8)
+    cfg = TomeConfig(db_path=db_path, embedding_dim=8)
+
+    with HybridDatabase(db_path=db_path, embedding_dim=8) as db:
+        indexer = IncrementalIndexer(db=db, embedder=embedder, config=cfg)
+
+        # First index healthy file (plus one file we'll make unreadable if non-root).
+        secret = corpus / "secret.md"
+        secret.write_text("# Secret\n\nContenido previo.\n", encoding="utf-8")
+        initial = indexer.index_directory(corpus)
+        assert initial.indexed_new == 2
+        assert initial.failed_files == ()
+
+        # Add a broken symlink with a supported extension.
+        broken = corpus / "broken.md"
+        broken.symlink_to(corpus / "does_not_exist.md")
+
+        check_perms = os.name == "posix" and os.geteuid() != 0
+        if check_perms:
+            secret.chmod(0o000)
+
+        try:
+            stats = indexer.index_directory(corpus)
+            failed_names = {name for name, _ in stats.failed_files}
+            assert "broken.md" in failed_names
+            assert stats.skipped_unchanged >= 1
+            if check_perms:
+                assert "secret.md" in failed_names
+                # Transient permission error must not delete previously indexed secret.md.
+                assert stats.deleted == 0
+                assert db.count_documents() == 2
+        finally:
+            if check_perms:
+                secret.chmod(0o600)

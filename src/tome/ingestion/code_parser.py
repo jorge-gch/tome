@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
@@ -30,7 +31,9 @@ FUNCTION_NODE_TYPES: dict[str, frozenset[str]] = {
     "javascript": frozenset({"function_declaration", "method_definition"}),
     "typescript": frozenset({"function_declaration", "method_definition"}),
     "cpp": frozenset({"function_definition"}),
-    "sql": frozenset({"statement", "create_table", "create_view", "create_function"}),
+    "sql": frozenset(
+        {"statement", "create_table", "create_view", "create_function", "create_trigger"}
+    ),
 }
 
 WRAPPER_NODE_TYPES: dict[str, frozenset[str]] = {
@@ -44,7 +47,7 @@ WRAPPER_NODE_TYPES: dict[str, frozenset[str]] = {
 CONTAINER_NODE_TYPES: dict[str, frozenset[str]] = {
     "python": frozenset(),
     "javascript": frozenset(),
-    "typescript": frozenset({"namespace_declaration"}),
+    "typescript": frozenset({"namespace_declaration", "internal_module"}),
     "cpp": frozenset({"namespace_definition"}),
     "sql": frozenset(),
 }
@@ -117,6 +120,205 @@ def _iter_descendants(node: Any) -> list[Any]:
     return visited
 
 
+_SQL_TABLE_RE = re.compile(r"^\s*CREATE\s+(?:(?:TEMP|TEMPORARY|VIRTUAL)\s+)?TABLE\b", re.IGNORECASE)
+_SQL_VIEW_RE = re.compile(r"^\s*CREATE\s+(?:(?:TEMP|TEMPORARY)\s+)?VIEW\b", re.IGNORECASE)
+_SQL_TRIGGER_RE = re.compile(r"^\s*CREATE\s+(?:(?:TEMP|TEMPORARY)\s+)?TRIGGER\b", re.IGNORECASE)
+_SQL_FUNC_RE = re.compile(r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\b", re.IGNORECASE)
+
+
+_SQL_CREATE_RE = re.compile(
+    r"^(?:--[^\n]*\n|/\*.*?\*/|\s)*"
+    r"CREATE\s+"
+    r"(?:OR\s+REPLACE\s+)?"
+    r"(?:(?:TEMP|TEMPORARY|VIRTUAL|UNIQUE)\s+)*"
+    r"(TABLE|VIEW|TRIGGER|FUNCTION|INDEX)\s+"
+    r"(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"(?:[\w\"`]+\.)?[\"`']?([a-zA-Z_]\w*)[\"`']?",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _collect_sql_units(source: str) -> list[_CodeUnit]:
+    """Split SQL/SQLite DDL into top-level statements preserving BEGIN...END blocks."""
+    units: list[_CodeUnit] = []
+    lines = source.splitlines()
+    n = len(source)
+    i = 0
+    stmt_start = 0
+    begin_depth = 0
+    in_single = False
+    in_double = False
+    in_line_comment = False
+    in_block_comment = False
+
+    def flush(end_pos: int) -> None:
+        raw = source[stmt_start:end_pos]
+        if not raw.strip():
+            return
+        start_line = source.count("\n", 0, stmt_start) + 1
+        end_line = source.count("\n", 0, max(stmt_start, end_pos - 1)) + 1
+        while start_line <= end_line and not lines[start_line - 1].strip():
+            start_line += 1
+        while end_line >= start_line and not lines[end_line - 1].strip():
+            end_line -= 1
+        if start_line > end_line:
+            return
+        match = _SQL_CREATE_RE.match(raw)
+        if match:
+            units.append(
+                _CodeUnit(
+                    symbol_name=match.group(2),
+                    start_line=start_line,
+                    end_line=end_line,
+                    kind=match.group(1).lower(),
+                )
+            )
+        else:
+            units.append(
+                _CodeUnit(
+                    symbol_name=None,
+                    start_line=start_line,
+                    end_line=end_line,
+                    kind="statement",
+                )
+            )
+
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
+            continue
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_single:
+            if ch == "'" and nxt == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == '"' and nxt == '"':
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+
+        if ch == "-" and nxt == "-":
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+
+        if ch.isalpha() or ch == "_":
+            w_end = i + 1
+            while w_end < n and (source[w_end].isalnum() or source[w_end] == "_"):
+                w_end += 1
+            word = source[i:w_end].upper()
+            if word == "BEGIN":
+                begin_depth += 1
+            elif word == "END" and begin_depth > 0:
+                begin_depth -= 1
+            i = w_end
+            continue
+
+        if ch == ";" and begin_depth == 0:
+            flush(i + 1)
+            stmt_start = i + 1
+        i += 1
+
+    flush(n)
+    return units
+
+
+def _classify_sql_kind(node: Any, source_bytes: bytes) -> str:
+    """Classify a SQL AST statement node into a semantic kind."""
+    if node.type == "create_table":
+        return "table"
+    if node.type == "create_view":
+        return "view"
+    if node.type == "create_trigger":
+        return "trigger"
+    if node.type == "create_function":
+        return "function"
+
+    snippet = _node_text(node, source_bytes)[:120]
+    if _SQL_TABLE_RE.match(snippet):
+        return "table"
+    if _SQL_VIEW_RE.match(snippet):
+        return "view"
+    if _SQL_TRIGGER_RE.match(snippet):
+        return "trigger"
+    if _SQL_FUNC_RE.match(snippet):
+        return "function"
+    return "statement"
+
+
+def _find_uncovered_spans(
+    lines: list[str],
+    start_line: int,
+    end_line: int,
+    covered_units: list[_CodeUnit],
+) -> list[tuple[int, int]]:
+    """Return non-blank contiguous 1-based line ranges in [start_line, end_line] not covered."""
+    if start_line > end_line:
+        return []
+
+    intervals = sorted(
+        (max(u.start_line, start_line), min(u.end_line, end_line))
+        for u in covered_units
+        if u.end_line >= start_line and u.start_line <= end_line
+    )
+    merged: list[tuple[int, int]] = []
+    for s, e in intervals:
+        if merged and s <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+
+    gaps: list[tuple[int, int]] = []
+    cursor = start_line
+    for s, e in merged:
+        if cursor < s:
+            gaps.append((cursor, s - 1))
+        cursor = e + 1
+    if cursor <= end_line:
+        gaps.append((cursor, end_line))
+
+    trimmed: list[tuple[int, int]] = []
+    for gs, ge in gaps:
+        while gs <= ge and not lines[gs - 1].strip():
+            gs += 1
+        while ge >= gs and not lines[ge - 1].strip():
+            ge -= 1
+        if gs <= ge:
+            trimmed.append((gs, ge))
+    return trimmed
+
+
 def _is_js_ts_function_var(node: Any) -> tuple[bool, str | None]:
     """Detect `const foo = (...) => {}` or `const foo = function() {}`."""
     if node.type not in {"lexical_declaration", "variable_declaration"}:
@@ -161,16 +363,19 @@ class CodeParser(BaseParser):
         lines = source.splitlines()
 
         units: list[_CodeUnit] = []
-        self._collect_units(
-            parent=tree.root_node,
-            lines=lines,
-            source_bytes=source_bytes,
-            language=language,
-            scope_prefix=None,
-            units=units,
-        )
+        if language == "sql" and tree.root_node.has_error:
+            units = _collect_sql_units(source)
+        else:
+            self._collect_units(
+                parent=tree.root_node,
+                lines=lines,
+                source_bytes=source_bytes,
+                language=language,
+                scope_prefix=None,
+                units=units,
+            )
 
-        # Fallback to line-based chunking if no AST symbols were extracted (e.g., script/config).
+        # Preserve top-level code (imports, docstrings, constants, __main__) between AST units.
         if not units:
             units.append(
                 _CodeUnit(
@@ -180,6 +385,14 @@ class CodeParser(BaseParser):
                     kind="module",
                 )
             )
+        else:
+            gap_units = [
+                _CodeUnit(symbol_name=None, start_line=gs, end_line=ge, kind="module")
+                for gs, ge in _find_uncovered_spans(lines, 1, len(lines), units)
+            ]
+            if gap_units:
+                units.extend(gap_units)
+            units.sort(key=lambda u: (u.start_line, u.end_line))
 
         return self._materialize_chunks(
             units=units, lines=lines, doc_path=doc_path, language=language
@@ -249,11 +462,28 @@ class CodeParser(BaseParser):
                     )
                 else:
                     body = node.child_by_field_name("body")
-                    before_count = len(units)
+                    member_units: list[_CodeUnit] = []
                     if body is not None:
-                        self._collect_units(body, lines, source_bytes, language, full_name, units)
-                    # If the oversized class had no extractable methods, keep it for line fallback.
-                    if len(units) == before_count:
+                        self._collect_units(
+                            body, lines, source_bytes, language, full_name, member_units
+                        )
+                    if member_units:
+                        header_units = [
+                            _CodeUnit(
+                                symbol_name=full_name,
+                                start_line=gs,
+                                end_line=ge,
+                                kind="class_header",
+                            )
+                            for gs, ge in _find_uncovered_spans(
+                                lines, outer_start, outer_end, member_units
+                            )
+                        ]
+                        combined = member_units + header_units
+                        combined.sort(key=lambda u: (u.start_line, u.end_line))
+                        units.extend(combined)
+                    else:
+                        # If the oversized class had no extractable methods, keep for line fallback.
                         units.append(
                             _CodeUnit(
                                 symbol_name=full_name,
@@ -269,12 +499,17 @@ class CodeParser(BaseParser):
                 full_name = (
                     f"{scope_prefix}.{sym_name}" if (scope_prefix and sym_name) else sym_name
                 )
+                unit_kind = (
+                    _classify_sql_kind(node, source_bytes)
+                    if language == "sql"
+                    else ("method" if scope_prefix else "function")
+                )
                 units.append(
                     _CodeUnit(
                         symbol_name=full_name,
                         start_line=outer_start,
                         end_line=outer_end,
-                        kind="method" if scope_prefix else "function",
+                        kind=unit_kind,
                     )
                 )
                 continue

@@ -2,78 +2,20 @@
 
 from __future__ import annotations
 
-import math
-from collections.abc import Sequence
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
-from tome.models import SearchResult
-
-
-class _CliTestEmbedder:
-    """Fast deterministic embedder used in CLI tests."""
-
-    def __init__(self, dim: int = 8) -> None:
-        self._dim = dim
-
-    @property
-    def dimension(self) -> int:
-        return self._dim
-
-    def _encode(self, text: str) -> list[float]:
-        vec = [0.0] * self._dim
-        for token in text.lower().split():
-            bucket = sum(ord(ch) for ch in token) % self._dim
-            vec[bucket] += 1.0
-        norm = math.sqrt(sum(v * v for v in vec)) or 1.0
-        return [v / norm for v in vec]
-
-    def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
-        return [self._encode(text) for text in texts]
-
-    def embed_query(self, query: str) -> list[float]:
-        return self._encode(query)
-
-
-class _CliTestReranker:
-    """Deterministic reranker stub used in CLI tests."""
-
-    @property
-    def enabled(self) -> bool:
-        return True
-
-    def rerank(
-        self,
-        query: str,
-        candidates: Sequence[SearchResult],
-        top_k: int | None = None,
-    ) -> list[SearchResult]:
-        q_tokens = set(query.lower().split())
-        scored = []
-        for item in candidates:
-            doc_tokens = set(item.chunk.content.lower().split())
-            score = len(q_tokens & doc_tokens) / max(len(q_tokens), 1)
-            scored.append((item, float(score)))
-        scored.sort(key=lambda pair: (-pair[1], pair[0].chunk.chunk_id))
-        if top_k is not None:
-            scored = scored[:top_k]
-        return [
-            SearchResult(
-                chunk=item.chunk,
-                bm25_score=item.bm25_score,
-                vector_score=item.vector_score,
-                rrf_score=item.rrf_score,
-                rerank_score=score,
-                final_rank=rank,
-            )
-            for rank, (item, score) in enumerate(scored, start=1)
-        ]
+from tome.retrieval.reranker import RerankerProtocol
+from tome.storage.embedder import EmbedderProtocol
 
 
 def test_cli_index_search_and_status_flow(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    make_embedder: Callable[[int], EmbedderProtocol],
+    make_reranker: Callable[[bool], RerankerProtocol],
 ) -> None:
     pytest.importorskip("typer")
     pytest.importorskip("rich")
@@ -84,8 +26,8 @@ def test_cli_index_search_and_status_flow(
 
     from tome.cli import main as cli_main
 
-    monkeypatch.setattr(cli_main, "build_embedder", lambda cfg: _CliTestEmbedder(dim=8))
-    monkeypatch.setattr(cli_main, "build_reranker", lambda cfg: _CliTestReranker())
+    monkeypatch.setattr(cli_main, "build_embedder", lambda cfg: make_embedder(8))
+    monkeypatch.setattr(cli_main, "build_reranker", lambda cfg: make_reranker(True))
 
     corpus = tmp_path / "notes"
     corpus.mkdir()
@@ -178,3 +120,47 @@ def test_cli_missing_db_exits_cleanly(tmp_path: Path) -> None:
     res_search = runner.invoke(cli_main.app, ["search", "bm25", "--db", str(missing_db)])
     assert res_search.exit_code == 1
     assert "No existe el índice" in res_search.output
+
+
+def test_cli_status_ignores_embedding_env_mismatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("typer")
+    pytest.importorskip("rich")
+    pytest.importorskip("sqlite_vec")
+
+    from typer.testing import CliRunner
+
+    from tome.cli import main as cli_main
+    from tome.storage.database import HybridDatabase
+
+    db_file = tmp_path / "status_mismatch.db"
+    with HybridDatabase(db_path=db_file, embedding_dim=8, embedding_model="model-original"):
+        pass
+
+    monkeypatch.setenv("TOME_EMBEDDING_DIM", "768")
+    monkeypatch.setenv("TOME_EMBEDDING_MODEL", "model-different")
+
+    runner = CliRunner()
+    res = runner.invoke(cli_main.app, ["status", "--db", str(db_file)])
+    assert res.exit_code == 0, res.output
+    assert "Estado del índice Tome" in res.output
+
+
+def test_cli_invalid_env_var_exits_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("typer")
+    pytest.importorskip("rich")
+
+    from typer.testing import CliRunner
+
+    from tome.cli import main as cli_main
+
+    monkeypatch.setenv("TOME_RRF_K", "abc")
+    runner = CliRunner()
+    res = runner.invoke(cli_main.app, ["status", "--db", str(tmp_path / "any.db")])
+    assert res.exit_code == 1
+    assert "Error de configuración" in res.output

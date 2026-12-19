@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import math
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -14,8 +13,9 @@ from tome.models import Chunk, ChunkMetadata, DocType, SearchResult
 from tome.retrieval.bm25 import sanitize_bm25_query
 from tome.retrieval.engine import HybridSearchEngine, SearchMode
 from tome.retrieval.fusion import reciprocal_rank_fusion
-from tome.retrieval.reranker import CrossEncoderReranker
+from tome.retrieval.reranker import CrossEncoderReranker, RerankerProtocol
 from tome.storage.database import HybridDatabase
+from tome.storage.embedder import EmbedderProtocol
 
 
 def _make_chunk(cid: str, path: str, doc_type: DocType, content: str) -> Chunk:
@@ -26,85 +26,6 @@ def _make_chunk(cid: str, path: str, doc_type: DocType, content: str) -> Chunk:
         content=content,
         metadata=ChunkMetadata(start_line=1, end_line=3),
     )
-
-
-class _DeterministicEmbedder:
-    """Simple L2-normalized token-bucket embedder for deterministic vector tests."""
-
-    def __init__(self, dim: int = 12) -> None:
-        self._dim = dim
-
-    @property
-    def dimension(self) -> int:
-        return self._dim
-
-    def _encode(self, text: str) -> list[float]:
-        vec = [0.0] * self._dim
-        for token in text.lower().replace(":", " ").replace("(", " ").replace(")", " ").split():
-            bucket = sum(ord(ch) for ch in token) % self._dim
-            vec[bucket] += 1.0
-        norm = math.sqrt(sum(v * v for v in vec)) or 1.0
-        return [v / norm for v in vec]
-
-    def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
-        return [self._encode(text) for text in texts]
-
-    def embed_query(self, query: str) -> list[float]:
-        return self._encode(query)
-
-
-class _KeywordOverlapReranker:
-    """Deterministic cross-encoder stub scoring exact query-token overlap."""
-
-    def __init__(self, enabled: bool = True) -> None:
-        self._enabled = enabled
-
-    @property
-    def enabled(self) -> bool:
-        return self._enabled
-
-    def rerank(
-        self,
-        query: str,
-        candidates: Sequence[SearchResult],
-        top_k: int | None = None,
-    ) -> list[SearchResult]:
-        if not self._enabled:
-            sliced = list(candidates[:top_k]) if top_k is not None else list(candidates)
-            return [
-                SearchResult(
-                    chunk=item.chunk,
-                    bm25_score=item.bm25_score,
-                    vector_score=item.vector_score,
-                    rrf_score=item.rrf_score,
-                    rerank_score=None,
-                    final_rank=rank,
-                )
-                for rank, item in enumerate(sliced, start=1)
-            ]
-
-        q_tokens = set(query.lower().split())
-        scored: list[tuple[SearchResult, float]] = []
-        for item in candidates:
-            doc_tokens = set(item.chunk.content.lower().split())
-            overlap = len(q_tokens & doc_tokens) / max(len(q_tokens), 1)
-            scored.append((item, float(overlap)))
-
-        scored.sort(key=lambda pair: (-pair[1], pair[0].chunk.chunk_id))
-        if top_k is not None:
-            scored = scored[:top_k]
-
-        return [
-            SearchResult(
-                chunk=item.chunk,
-                bm25_score=item.bm25_score,
-                vector_score=item.vector_score,
-                rrf_score=item.rrf_score,
-                rerank_score=score,
-                final_rank=rank,
-            )
-            for rank, (item, score) in enumerate(scored, start=1)
-        ]
 
 
 def test_sanitize_bm25_query_handles_code_and_error_symbols() -> None:
@@ -194,11 +115,15 @@ def test_cross_encoder_reranker_toggle_and_scoring() -> None:
     assert out_enabled[0].final_rank == 1
 
 
-def test_hybrid_search_engine_all_four_modes_and_filters(tmp_path: Path) -> None:
+def test_hybrid_search_engine_all_four_modes_and_filters(
+    tmp_path: Path,
+    make_embedder: Callable[[int], EmbedderProtocol],
+    make_reranker: Callable[[bool], RerankerProtocol],
+) -> None:
     pytest.importorskip("sqlite_vec")
 
-    embedder = _DeterministicEmbedder(dim=12)
-    reranker = _KeywordOverlapReranker(enabled=True)
+    embedder = make_embedder(12)
+    reranker = make_reranker(True)
     config = TomeConfig(
         db_path=tmp_path / "search.db",
         embedding_dim=12,

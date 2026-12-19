@@ -78,7 +78,11 @@ def build_synthesizer(config: TomeConfig, model: str | None = None) -> OllamaSyn
 
 
 def _resolve_config(db: Path | None) -> TomeConfig:
-    config = TomeConfig.from_env()
+    try:
+        config = TomeConfig.from_env()
+    except ValueError as exc:
+        console.print(f"[red]Error de configuración:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
     if db is not None:
         config = replace(config, db_path=db.expanduser())
     return config
@@ -156,28 +160,36 @@ def index_command(
     config = _resolve_config(db)
     embedder = build_embedder(config)
 
-    with HybridDatabase(db_path=config.db_path, embedding_dim=embedder.dimension) as database:
-        indexer = IncrementalIndexer(db=database, embedder=embedder, config=config)
+    try:
+        with HybridDatabase(
+            db_path=config.db_path,
+            embedding_dim=embedder.dimension,
+            embedding_model=config.embedding_model,
+        ) as database:
+            indexer = IncrementalIndexer(db=database, embedder=embedder, config=config)
 
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            MofNCompleteColumn(),
-            TimeElapsedColumn(),
-            console=console,
-        ) as progress:
-            task_id = progress.add_task("Indexando archivos...", total=None)
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                BarColumn(),
+                MofNCompleteColumn(),
+                TimeElapsedColumn(),
+                console=console,
+            ) as progress:
+                task_id = progress.add_task("Indexando archivos...", total=None)
 
-            def on_progress(completed: int, total: int, current_file: str) -> None:
-                progress.update(
-                    task_id,
-                    total=total,
-                    completed=completed,
-                    description=f"Indexando {current_file}",
-                )
+                def on_progress(completed: int, total: int, current_file: str) -> None:
+                    progress.update(
+                        task_id,
+                        total=total,
+                        completed=completed,
+                        description=f"Indexando {current_file}",
+                    )
 
-            stats = indexer.index_directory(target, on_progress=on_progress)
+                stats = indexer.index_directory(target, on_progress=on_progress)
+    except ValueError as exc:
+        console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
 
     summary = Table(title=f"Resumen de indexación ({config.db_path})", show_header=True)
     summary.add_column("Métrica", style="bold cyan")
@@ -234,20 +246,28 @@ def search_command(
     embedder = build_embedder(config)
     reranker = build_reranker(config)
 
-    with HybridDatabase(db_path=config.db_path, embedding_dim=embedder.dimension) as database:
-        engine = HybridSearchEngine(
-            db=database,
-            embedder=embedder,
-            config=config,
-            reranker=reranker,
-        )
-        results, metrics = engine.search(
-            query=query,
-            mode=mode,
-            top_k=top_k,
-            doc_type=doc_type,
-            path_prefix=path_prefix,
-        )
+    try:
+        with HybridDatabase(
+            db_path=config.db_path,
+            embedding_dim=embedder.dimension,
+            embedding_model=config.embedding_model,
+        ) as database:
+            engine = HybridSearchEngine(
+                db=database,
+                embedder=embedder,
+                config=config,
+                reranker=reranker,
+            )
+            results, metrics = engine.search(
+                query=query,
+                mode=mode,
+                top_k=top_k,
+                doc_type=doc_type,
+                path_prefix=path_prefix,
+            )
+    except ValueError as exc:
+        console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
 
     if not results:
         console.print(f"[yellow]Sin resultados para:[/yellow] {query!r}")
@@ -286,8 +306,11 @@ def status_command(
         )
         raise typer.Exit(code=1)
 
-    embedder = build_embedder(config)
-    with HybridDatabase(db_path=config.db_path, embedding_dim=embedder.dimension) as database:
+    with HybridDatabase(
+        db_path=config.db_path,
+        embedding_dim=None,
+        embedding_model=None,
+    ) as database:
         st = database.get_status()
 
     size_mb = st.db_size_bytes / (1024 * 1024)
@@ -352,20 +375,28 @@ def ask_command(
     reranker = build_reranker(config)
     synthesizer = build_synthesizer(config, model=model)
 
-    with HybridDatabase(db_path=config.db_path, embedding_dim=embedder.dimension) as database:
-        engine = HybridSearchEngine(
-            db=database,
-            embedder=embedder,
-            config=config,
-            reranker=reranker,
-        )
-        results, metrics = engine.search(
-            query=question,
-            mode=mode,
-            top_k=top_k,
-            doc_type=doc_type,
-            path_prefix=path_prefix,
-        )
+    try:
+        with HybridDatabase(
+            db_path=config.db_path,
+            embedding_dim=embedder.dimension,
+            embedding_model=config.embedding_model,
+        ) as database:
+            engine = HybridSearchEngine(
+                db=database,
+                embedder=embedder,
+                config=config,
+                reranker=reranker,
+            )
+            results, metrics = engine.search(
+                query=question,
+                mode=mode,
+                top_k=top_k,
+                doc_type=doc_type,
+                path_prefix=path_prefix,
+            )
+    except ValueError as exc:
+        console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
 
     console.print(f"[bold cyan]Respuesta ({escape(synthesizer.model)}):[/bold cyan]")
     try:

@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import math
-from collections.abc import Sequence
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -21,68 +20,14 @@ from tome.evaluation.benchmark import (
 )
 from tome.models import Chunk, ChunkMetadata, DocType, SearchResult
 from tome.retrieval.engine import HybridSearchEngine, SearchMode
+from tome.retrieval.reranker import RerankerProtocol
 from tome.storage.database import HybridDatabase
+from tome.storage.embedder import EmbedderProtocol
 from tome.storage.indexer import IncrementalIndexer
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SAMPLE_CORPUS_DIR = REPO_ROOT / "examples" / "sample_corpus"
 EVAL_QUERIES_PATH = REPO_ROOT / "examples" / "eval_queries.json"
-
-
-class _BenchTestEmbedder:
-    def __init__(self, dim: int = 16) -> None:
-        self._dim = dim
-
-    @property
-    def dimension(self) -> int:
-        return self._dim
-
-    def _encode(self, text: str) -> list[float]:
-        vec = [0.0] * self._dim
-        for token in text.lower().split():
-            bucket = sum(ord(ch) for ch in token) % self._dim
-            vec[bucket] += 1.0
-        norm = math.sqrt(sum(v * v for v in vec)) or 1.0
-        return [v / norm for v in vec]
-
-    def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
-        return [self._encode(text) for text in texts]
-
-    def embed_query(self, query: str) -> list[float]:
-        return self._encode(query)
-
-
-class _BenchTestReranker:
-    @property
-    def enabled(self) -> bool:
-        return True
-
-    def rerank(
-        self,
-        query: str,
-        candidates: Sequence[SearchResult],
-        top_k: int | None = None,
-    ) -> list[SearchResult]:
-        q_tokens = set(query.lower().split())
-        scored = []
-        for item in candidates:
-            doc_tokens = set(item.chunk.content.lower().split())
-            score = len(q_tokens & doc_tokens) / max(len(q_tokens), 1)
-            scored.append((item, float(score)))
-        scored.sort(key=lambda pair: (-pair[1], pair[0].chunk.chunk_id))
-        if top_k is not None:
-            scored = scored[:top_k]
-        return [
-            SearchResult(
-                chunk=item.chunk,
-                bm25_score=item.bm25_score,
-                vector_score=item.vector_score,
-                rrf_score=item.rrf_score,
-                rerank_score=score,
-                final_rank=rank,
-            )
-            for rank, (item, score) in enumerate(scored, start=1)
-        ]
 
 
 def test_percentile_p50_and_p95() -> None:
@@ -160,7 +105,11 @@ def test_eval_dataset_integrity_and_markdown_table() -> None:
     assert "| `bm25` | 0.800 | 0.900 | 0.750 | 1.2 | 2.8 |" in table
 
 
-def test_run_benchmark_across_all_four_modes(tmp_path: Path) -> None:
+def test_run_benchmark_across_all_four_modes(
+    tmp_path: Path,
+    make_embedder: Callable[[int], EmbedderProtocol],
+    make_reranker: Callable[[bool], RerankerProtocol],
+) -> None:
     pytest.importorskip("sqlite_vec")
     pytest.importorskip("tree_sitter_language_pack")
 
@@ -173,8 +122,8 @@ def test_run_benchmark_across_all_four_modes(tmp_path: Path) -> None:
         rerank_top_k=10,
         final_top_k=5,
     )
-    embedder = _BenchTestEmbedder(dim=16)
-    reranker = _BenchTestReranker()
+    embedder = make_embedder(16)
+    reranker = make_reranker(True)
 
     with HybridDatabase(db_path=config.db_path, embedding_dim=16) as db:
         indexer = IncrementalIndexer(db=db, embedder=embedder, config=config)

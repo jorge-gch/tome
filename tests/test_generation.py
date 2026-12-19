@@ -63,8 +63,11 @@ def test_format_citation_and_context_block() -> None:
     assert format_citation(no_loc) == "[b.md]"
 
     context = build_context_block(results)
+    assert '<document index="1" source="[archivo.py:L12-L40]">' in context
     assert "1. [archivo.py:L12-L40]" in context
+    assert '<document index="2" source="[tema3.pdf, p. 8]">' in context
     assert "2. [tema3.pdf, p. 8]" in context
+    assert "</document>" in context
 
     synth = OllamaSynthesizer(model="llama3.2")
     messages = synth.build_messages("¿Qué valor usa k en RRF?", results)
@@ -72,6 +75,8 @@ def test_format_citation_and_context_block() -> None:
     assert messages[0]["role"] == "system"
     assert messages[0]["content"] == STRICT_SYSTEM_PROMPT
     assert INSUFFICIENT_EVIDENCE_MSG in messages[0]["content"]
+    assert "<document" in messages[0]["content"]
+    assert "no confiables" in messages[0]["content"]
     assert messages[1]["role"] == "user"
     assert "[archivo.py:L12-L40]" in messages[1]["content"]
     assert "[tema3.pdf, p. 8]" in messages[1]["content"]
@@ -262,3 +267,50 @@ def test_cli_ask_streams_answer_and_handles_ollama_errors(
     res_err = runner.invoke(cli_main.app, ["ask", "¿Qué valor de k usa rrf?", "--db", str(db_file)])
     assert res_err.exit_code == 1
     assert "ollama serve" in res_err.output
+
+
+def test_ollama_synthesizer_malformed_ndjson_http500_and_stream_error() -> None:
+    httpx = pytest.importorskip("httpx")
+    from tome.generation.synthesizer import (
+        OllamaError,
+        OllamaModelNotFoundError,
+        OllamaSynthesizer,
+    )
+
+    # 1. Malformed NDJSON chunk raises OllamaError (not raw JSONDecodeError)
+    def bad_json_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"{not valid json\n")
+
+    synth_bad = OllamaSynthesizer(transport=httpx.MockTransport(bad_json_handler))
+    with pytest.raises(OllamaError, match="JSON inválida"):
+        synth_bad.synthesize("¿Qué es BM25?", _sample_results())
+
+    # 2. HTTP 500 raises OllamaError
+    def server_err_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, content=b"internal failure")
+
+    synth_500 = OllamaSynthesizer(transport=httpx.MockTransport(server_err_handler))
+    with pytest.raises(OllamaError, match="HTTP 500"):
+        synth_500.synthesize("¿Qué es BM25?", _sample_results())
+
+    # 3. Stream-level error object
+    def stream_err_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=json.dumps({"error": "out of memory"}).encode("utf-8"))
+
+    synth_stream_err = OllamaSynthesizer(transport=httpx.MockTransport(stream_err_handler))
+    with pytest.raises(OllamaError, match="out of memory"):
+        synth_stream_err.synthesize("¿Qué es BM25?", _sample_results())
+
+    # 4. Stream-level missing model error
+    def stream_missing_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=json.dumps({"error": "model 'foo' not found"}).encode("utf-8"),
+        )
+
+    synth_missing = OllamaSynthesizer(
+        model="foo",
+        transport=httpx.MockTransport(stream_missing_handler),
+    )
+    with pytest.raises(OllamaModelNotFoundError, match="ollama pull foo"):
+        synth_missing.synthesize("¿Qué es BM25?", _sample_results())

@@ -2,43 +2,20 @@
 
 from __future__ import annotations
 
-import math
-from collections.abc import Sequence
+import json
+import os
+import sqlite3
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
+from tests.conftest import DeterministicTestEmbedder
 from tome.ingestion.notes_parser import NotesParser
-from tome.storage.database import HybridDatabase
+from tome.models import DocType
+from tome.storage.database import SCHEMA_VERSION, HybridDatabase, serialize_f32
 from tome.storage.embedder import FastEmbedder
 from tome.storage.indexer import IncrementalIndexer
-
-
-class DeterministicTestEmbedder:
-    """Fast, deterministic L2-normalized embedder for integration tests (no model download)."""
-
-    def __init__(self, dim: int = 8) -> None:
-        self._dim = dim
-        self.doc_calls: int = 0
-
-    @property
-    def dimension(self) -> int:
-        return self._dim
-
-    def _encode(self, text: str) -> list[float]:
-        vec = [0.0] * self._dim
-        for token in text.lower().split():
-            bucket = sum(ord(ch) for ch in token) % self._dim
-            vec[bucket] += 1.0
-        norm = math.sqrt(sum(v * v for v in vec)) or 1.0
-        return [v / norm for v in vec]
-
-    def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
-        self.doc_calls += 1
-        return [self._encode(text) for text in texts]
-
-    def embed_query(self, query: str) -> list[float]:
-        return self._encode(query)
 
 
 def test_fast_embedder_lazy_loading_and_batching() -> None:
@@ -64,7 +41,10 @@ def test_fast_embedder_lazy_loading_and_batching() -> None:
     assert embedder.embed_query("consulta") == [0.5, 0.5, 0.5, 0.5]
 
 
-def test_hybrid_database_and_incremental_indexer_lifecycle(tmp_path: Path) -> None:
+def test_hybrid_database_and_incremental_indexer_lifecycle(
+    tmp_path: Path,
+    make_embedder: Callable[[int], DeterministicTestEmbedder],
+) -> None:
     pytest.importorskip("sqlite_vec")
 
     corpus_dir = tmp_path / "corpus"
@@ -82,7 +62,7 @@ def test_hybrid_database_and_incremental_indexer_lifecycle(tmp_path: Path) -> No
     )
 
     db_path = tmp_path / "tome.db"
-    embedder = DeterministicTestEmbedder(dim=8)
+    embedder = make_embedder(8)
 
     with HybridDatabase(db_path=db_path, embedding_dim=8) as db:
         indexer = IncrementalIndexer(
@@ -153,3 +133,183 @@ def test_hybrid_database_and_incremental_indexer_lifecycle(tmp_path: Path) -> No
         db.check_fts_integrity()
 
         assert db.search_bm25("unicode61", top_k=5) == []
+
+
+def test_multi_directory_sources_isolated_and_collision_safe(
+    tmp_path: Path,
+    make_embedder: Callable[[int], DeterministicTestEmbedder],
+) -> None:
+    pytest.importorskip("sqlite_vec")
+
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+
+    (dir_a / "readme.md").write_text("# Alpha\n\nContenido exclusivo alfa.\n", encoding="utf-8")
+    (dir_a / "a.md").write_text("# Nota A\n\nDocumento en carpeta A.\n", encoding="utf-8")
+    (dir_b / "readme.md").write_text("# Beta\n\nContenido exclusivo beta.\n", encoding="utf-8")
+    (dir_b / "b.md").write_text("# Nota B\n\nDocumento en carpeta B.\n", encoding="utf-8")
+
+    db_path = tmp_path / "multi.db"
+    embedder = make_embedder(8)
+
+    with HybridDatabase(db_path=db_path, embedding_dim=8, embedding_model="test/model-a") as db:
+        indexer = IncrementalIndexer(
+            db=db,
+            embedder=embedder,
+            parsers=[NotesParser(max_chunk_chars=1000, chunk_overlap_chars=100)],
+        )
+
+        stats_a = indexer.index_directory(dir_a)
+        assert stats_a.indexed_new == 2
+        assert stats_a.deleted == 0
+
+        stats_b = indexer.index_directory(dir_b)
+        assert stats_b.indexed_new == 2
+        assert stats_b.deleted == 0
+
+        assert db.count_documents() == 4
+        assert db.count_chunks() == 4
+        assert db.count_vectors() == 4
+        assert len(db.list_sources()) == 2
+        assert len(db.search_bm25("alfa", top_k=5)) == 1
+        assert len(db.search_bm25("beta", top_k=5)) == 1
+
+        # Deleting b.md and reindexing dir_b must only affect dir_b.
+        (dir_b / "b.md").unlink()
+        stats_b2 = indexer.index_directory(dir_b)
+        assert stats_b2.deleted == 1
+        assert stats_b2.skipped_unchanged == 1
+
+        assert db.count_documents() == 3
+        assert db.count_chunks() == 3
+        assert db.count_vectors() == 3
+        assert len(db.search_bm25("alfa", top_k=5)) == 1
+        assert len(db.search_bm25("beta", top_k=5)) == 1
+        assert db.search_bm25("carpeta B", top_k=5) == []
+        db.check_fts_integrity()
+
+
+def test_migration_v1_to_v2_preserves_data_and_indices(
+    tmp_path: Path,
+    make_embedder: Callable[[int], DeterministicTestEmbedder],
+) -> None:
+    sqlite_vec = pytest.importorskip("sqlite_vec")
+
+    db_path = tmp_path / "legacy_v1.db"
+    embedder = make_embedder(4)
+    content = "Apunte heredado sobre fusión recíproca en esquema v1."
+    vec = embedder.embed_documents([content])[0]
+
+    conn = sqlite3.connect(str(db_path))
+    conn.enable_load_extension(True)
+    sqlite_vec.load(conn)
+    conn.enable_load_extension(False)
+    conn.executescript(
+        """
+        CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE documents (
+            path TEXT PRIMARY KEY,
+            file_hash TEXT NOT NULL,
+            doc_type TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE chunks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chunk_id TEXT NOT NULL UNIQUE,
+            doc_path TEXT NOT NULL,
+            doc_type TEXT NOT NULL,
+            content TEXT NOT NULL,
+            metadata_json TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            FOREIGN KEY (doc_path) REFERENCES documents(path) ON DELETE CASCADE
+        );
+        CREATE INDEX idx_chunks_doc_path ON chunks(doc_path);
+        CREATE VIRTUAL TABLE chunks_fts USING fts5(
+            content,
+            content='chunks',
+            content_rowid='id',
+            tokenize='unicode61 remove_diacritics 2'
+        );
+        CREATE TRIGGER chunks_ai AFTER INSERT ON chunks BEGIN
+            INSERT INTO chunks_fts(rowid, content) VALUES (new.id, new.content);
+        END;
+        CREATE TRIGGER chunks_ad AFTER DELETE ON chunks BEGIN
+            INSERT INTO chunks_fts(chunks_fts, rowid, content)
+            VALUES ('delete', old.id, old.content);
+        END;
+        CREATE TRIGGER chunks_au AFTER UPDATE ON chunks BEGIN
+            INSERT INTO chunks_fts(chunks_fts, rowid, content)
+            VALUES ('delete', old.id, old.content);
+            INSERT INTO chunks_fts(rowid, content) VALUES (new.id, new.content);
+        END;
+        CREATE VIRTUAL TABLE chunks_vec USING vec0(
+            chunk_rowid INTEGER PRIMARY KEY,
+            embedding float[4] distance_metric=cosine
+        );
+        """
+    )
+    conn.execute("INSERT INTO index_meta(key, value) VALUES ('embedding_dim', '4')")
+    conn.execute(
+        "INSERT INTO documents(path, file_hash, doc_type, updated_at) VALUES (?, ?, ?, ?)",
+        ("legacy.md", "hash123", DocType.MARKDOWN.value, "2026-01-01T00:00:00+00:00"),
+    )
+    cur = conn.execute(
+        """
+        INSERT INTO chunks(chunk_id, doc_path, doc_type, content, metadata_json, content_hash)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            "legacy.md::0",
+            "legacy.md",
+            DocType.MARKDOWN.value,
+            content,
+            json.dumps({"start_line": 1, "end_line": 2}),
+            "chash123",
+        ),
+    )
+    rowid = cur.lastrowid
+    conn.execute(
+        "INSERT INTO chunks_vec(chunk_rowid, embedding) VALUES (?, ?)",
+        (rowid, serialize_f32(vec)),
+    )
+    conn.execute("PRAGMA user_version = 1;")
+    conn.commit()
+    conn.close()
+
+    with HybridDatabase(db_path=db_path, embedding_dim=4, embedding_model="test/migrated") as db:
+        version = int(db.conn.execute("PRAGMA user_version;").fetchone()[0])
+        assert version == SCHEMA_VERSION
+        assert db.count_documents() == 1
+        assert db.count_chunks() == 1
+        assert db.count_vectors() == 1
+        db.check_fts_integrity()
+
+        bm25_hits = db.search_bm25("fusion reciproca", top_k=5)
+        assert len(bm25_hits) == 1
+        assert bm25_hits[0][0].doc_path == "legacy.md"
+
+        vec_hits = db.search_vector(embedder.embed_query("esquema v1"), top_k=5)
+        assert len(vec_hits) == 1
+        assert vec_hits[0][0].doc_path == "legacy.md"
+
+
+def test_embedding_model_and_dim_mismatch_and_posix_permissions(tmp_path: Path) -> None:
+    pytest.importorskip("sqlite_vec")
+
+    db_path = tmp_path / "secure" / "tome.db"
+    with HybridDatabase(db_path=db_path, embedding_dim=8, embedding_model="model-alpha") as db:
+        assert db.embedding_dim == 8
+
+    if os.name == "posix":
+        assert (db_path.stat().st_mode & 0o777) == 0o600
+        assert (db_path.parent.stat().st_mode & 0o777) == 0o700
+
+    with pytest.raises(ValueError, match="embedding_model"):
+        with HybridDatabase(db_path=db_path, embedding_dim=8, embedding_model="model-beta"):
+            pass
+
+    with pytest.raises(ValueError, match="embedding_dim"):
+        with HybridDatabase(db_path=db_path, embedding_dim=16, embedding_model="model-alpha"):
+            pass

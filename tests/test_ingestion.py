@@ -19,9 +19,16 @@ def test_code_parser_keeps_functions_and_classes_intact() -> None:
     parser = CodeParser(max_chunk_chars=1500, chunk_overlap_chars=100)
     chunks = parser.parse(FIXTURES_DIR / "sample.py")
 
-    assert len(chunks) == 2
+    assert len(chunks) == 3
 
-    fn_chunk, cls_chunk = chunks
+    mod_chunk, fn_chunk, cls_chunk = chunks
+    assert mod_chunk.doc_type is DocType.CODE
+    assert mod_chunk.metadata.symbol_name is None
+    assert mod_chunk.metadata.start_line == 1
+    assert mod_chunk.metadata.end_line == 3
+    assert mod_chunk.metadata.extra["kind"] == "module"
+    assert "from __future__ import annotations" in mod_chunk.content
+
     assert fn_chunk.doc_type is DocType.CODE
     assert fn_chunk.metadata.symbol_name == "bm25_idf"
     assert fn_chunk.metadata.language == "python"
@@ -187,3 +194,101 @@ def test_directory_scanner_ignores_excluded_dirs_and_detects_changes(tmp_path: P
     assert [f.relative_path for f in second.modified_files] == ["notes.md"]
     assert second.deleted_paths == ("src/main.py",)
     assert second.unchanged_paths == ()
+
+
+def test_code_parser_preserves_top_level_constants_and_oversized_class_headers() -> None:
+    config_path = Path(__file__).resolve().parents[1] / "src" / "tome" / "config.py"
+    parser = CodeParser(max_chunk_chars=1500, chunk_overlap_chars=200)
+    chunks = parser.parse(config_path)
+
+    all_text = "\n".join(c.content for c in chunks)
+    assert "DEFAULT_EMBEDDING_MODEL" in all_text
+    assert "DEFAULT_RERANKER_MODEL" in all_text
+    assert "class TomeConfig:" in all_text
+    assert "rrf_k: int = 60" in all_text
+
+    header_chunks = [
+        c
+        for c in chunks
+        if c.metadata.symbol_name == "TomeConfig" and c.metadata.extra.get("kind") == "class_header"
+    ]
+    assert len(header_chunks) >= 1
+    assert "rrf_k: int = 60" in "\n".join(c.content for c in header_chunks)
+
+    symbols = [c.metadata.symbol_name for c in chunks]
+    assert "TomeConfig.__post_init__" in symbols
+    assert "TomeConfig.from_env" in symbols
+    assert "TomeConfig.to_dict" in symbols
+
+    # Ensure every non-blank line in config.py is covered by at least one chunk.
+    covered_lines: set[int] = set()
+    for c in chunks:
+        assert c.metadata.start_line is not None and c.metadata.end_line is not None
+        covered_lines.update(range(c.metadata.start_line, c.metadata.end_line + 1))
+    for line_no, line in enumerate(config_path.read_text(encoding="utf-8").splitlines(), start=1):
+        if line.strip():
+            assert line_no in covered_lines, f"Line {line_no} lost: {line!r}"
+
+
+def test_code_parser_multilanguage_js_ts_cpp_sql() -> None:
+    parser = CodeParser(max_chunk_chars=1500, chunk_overlap_chars=100)
+
+    # JavaScript
+    js_src = (
+        "const VERSION = 1;\n\n"
+        "export const add = (a, b) => a + b;\n\n"
+        "function helper(x) {\n  return x * 2;\n}\n\n"
+        "export class Store {\n  get(k) {\n    return k;\n  }\n}\n"
+    )
+    js_chunks = parser.parse_source(js_src, doc_path="app.js", language="javascript")
+    js_symbols = {c.metadata.symbol_name for c in js_chunks}
+    assert {"add", "helper", "Store"}.issubset(js_symbols)
+    assert any("const VERSION = 1;" in c.content for c in js_chunks)
+
+    # TypeScript
+    ts_src = (
+        "export interface Hit {\n  id: string;\n  score: number;\n}\n\n"
+        "export namespace Search {\n"
+        "  export const normalize = (v: number): number => v;\n"
+        "  export class Engine {\n"
+        "    run(): Hit[] { return []; }\n"
+        "  }\n"
+        "}\n"
+    )
+    ts_chunks = parser.parse_source(ts_src, doc_path="search.ts", language="typescript")
+    ts_symbols = {c.metadata.symbol_name for c in ts_chunks}
+    assert "Hit" in ts_symbols
+    assert "Search.normalize" in ts_symbols
+    assert "Search.Engine" in ts_symbols
+
+    # C++
+    cpp_src = (
+        "#include <vector>\n\n"
+        "namespace math {\n"
+        "struct Vec {\n  float x;\n};\n\n"
+        "float dot(const float* a, const float* b, int n) {\n"
+        "  float s = 0;\n  for (int i = 0; i < n; ++i) s += a[i] * b[i];\n  return s;\n"
+        "}\n"
+        "}\n"
+    )
+    cpp_chunks = parser.parse_source(cpp_src, doc_path="vec.cpp", language="cpp")
+    cpp_symbols = {c.metadata.symbol_name for c in cpp_chunks}
+    assert "math.Vec" in cpp_symbols
+    assert "math.dot" in cpp_symbols
+    assert any("#include <vector>" in c.content for c in cpp_chunks)
+
+    # SQL (including SQLite CREATE VIRTUAL TABLE before CREATE VIEW and CREATE TRIGGER)
+    sql_src = (
+        "CREATE TABLE docs (\n  id INTEGER PRIMARY KEY,\n  body TEXT NOT NULL\n);\n\n"
+        "CREATE VIRTUAL TABLE docs_fts USING fts5(body);\n\n"
+        "CREATE VIEW active_docs AS SELECT id, body FROM docs;\n\n"
+        "CREATE TRIGGER docs_ai AFTER INSERT ON docs BEGIN\n"
+        "  INSERT INTO docs_fts(rowid, body) VALUES (new.id, new.body);\n"
+        "END;\n"
+    )
+    sql_chunks = parser.parse_source(sql_src, doc_path="schema.sql", language="sql")
+    sql_by_name = {c.metadata.symbol_name: c.metadata.extra.get("kind") for c in sql_chunks}
+    assert sql_by_name.get("docs") == "table"
+    assert sql_by_name.get("docs_fts") == "table"
+    assert sql_by_name.get("active_docs") == "view"
+    assert sql_by_name.get("docs_ai") == "trigger"

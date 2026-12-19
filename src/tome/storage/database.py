@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 import struct
@@ -10,10 +11,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
+from tome.config import DEFAULT_DB_PATH
 from tome.models import Chunk, ChunkMetadata, DocType
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,12 +68,27 @@ def _load_sqlite_vec(conn: sqlite3.Connection) -> None:
 class HybridDatabase:
     """SQLite database storing documents, chunks, FTS5 inverted index, and sqlite-vec vectors."""
 
-    def __init__(self, db_path: Path | str, embedding_dim: int = 384) -> None:
-        if embedding_dim < 1:
+    def __init__(
+        self,
+        db_path: Path | str,
+        embedding_dim: int | None = 384,
+        embedding_model: str | None = None,
+    ) -> None:
+        if embedding_dim is not None and embedding_dim < 1:
             raise ValueError("embedding_dim must be >= 1")
         self.db_path = Path(db_path)
-        self.embedding_dim = embedding_dim
+        self._configured_embedding_dim = embedding_dim
+        self._resolved_embedding_dim = embedding_dim
+        self.embedding_model = embedding_model
         self._conn: sqlite3.Connection | None = None
+
+    @property
+    def embedding_dim(self) -> int:
+        """Resolved embedding dimension for the database."""
+        if self._resolved_embedding_dim is None:
+            self.initialize()
+        assert self._resolved_embedding_dim is not None
+        return self._resolved_embedding_dim
 
     @property
     def conn(self) -> sqlite3.Connection:
@@ -92,8 +110,15 @@ class HybridDatabase:
         if self._conn is not None:
             return
 
-        if str(self.db_path) != ":memory:":
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        is_memory = str(self.db_path) == ":memory:"
+        if not is_memory:
+            parent_dir = self.db_path.parent
+            parent_existed = parent_dir.exists()
+            parent_dir.mkdir(parents=True, exist_ok=True)
+            if os.name == "posix" and (
+                not parent_existed or parent_dir.resolve() == DEFAULT_DB_PATH.parent.resolve()
+            ):
+                os.chmod(parent_dir, 0o700)
 
         conn = sqlite3.connect(str(self.db_path))
         conn.row_factory = sqlite3.Row
@@ -108,6 +133,9 @@ class HybridDatabase:
             conn.close()
             raise
 
+        if not is_memory and os.name == "posix" and self.db_path.exists():
+            os.chmod(self.db_path, 0o600)
+
         self._conn = conn
 
     def close(self) -> None:
@@ -120,85 +148,341 @@ class HybridDatabase:
         current_version = int(conn.execute("PRAGMA user_version;").fetchone()[0])
 
         if current_version == 0:
-            conn.executescript(
-                f"""
-                CREATE TABLE IF NOT EXISTS index_meta (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS documents (
-                    path TEXT PRIMARY KEY,
-                    file_hash TEXT NOT NULL,
-                    doc_type TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS chunks (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    chunk_id TEXT NOT NULL UNIQUE,
-                    doc_path TEXT NOT NULL,
-                    doc_type TEXT NOT NULL,
-                    content TEXT NOT NULL,
-                    metadata_json TEXT NOT NULL,
-                    content_hash TEXT NOT NULL,
-                    FOREIGN KEY (doc_path) REFERENCES documents(path) ON DELETE CASCADE
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_chunks_doc_path ON chunks(doc_path);
-
-                CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
-                    content,
-                    content='chunks',
-                    content_rowid='id',
-                    tokenize='unicode61 remove_diacritics 2'
-                );
-
-                CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
-                    INSERT INTO chunks_fts(rowid, content) VALUES (new.id, new.content);
-                END;
-
-                CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
-                    INSERT INTO chunks_fts(chunks_fts, rowid, content)
-                    VALUES ('delete', old.id, old.content);
-                END;
-
-                CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE ON chunks BEGIN
-                    INSERT INTO chunks_fts(chunks_fts, rowid, content)
-                    VALUES ('delete', old.id, old.content);
-                    INSERT INTO chunks_fts(rowid, content) VALUES (new.id, new.content);
-                END;
-
-                CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vec USING vec0(
-                    chunk_rowid INTEGER PRIMARY KEY,
-                    embedding float[{self.embedding_dim}] distance_metric=cosine
-                );
-                """
-            )
-            conn.execute(
-                "INSERT OR REPLACE INTO index_meta(key, value) VALUES ('embedding_dim', ?)",
-                (str(self.embedding_dim),),
-            )
-            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
-            conn.commit()
-        elif current_version == SCHEMA_VERSION:
-            row = conn.execute(
-                "SELECT value FROM index_meta WHERE key = 'embedding_dim'"
-            ).fetchone()
-            if row is not None and int(row["value"]) != self.embedding_dim:
-                raise ValueError(
-                    f"Database embedding_dim={row['value']} does not match configured "
-                    f"embedding_dim={self.embedding_dim}."
-                )
-        else:
+            self._create_schema_v2(conn)
+        elif current_version == 1:
+            self._migrate_v1_to_v2(conn)
+        elif current_version != SCHEMA_VERSION:
             raise RuntimeError(
                 f"Unsupported database schema version {current_version} "
                 f"(expected {SCHEMA_VERSION})."
             )
 
-    def get_document_hashes(self) -> dict[str, str]:
+        self._validate_and_sync_meta(conn)
+
+    def _create_schema_v2(self, conn: sqlite3.Connection) -> None:
+        if self._configured_embedding_dim is None:
+            raise ValueError("embedding_dim must be provided when creating a new database")
+
+        now_iso = datetime.now(tz=UTC).isoformat()
+        conn.executescript(
+            f"""
+            CREATE TABLE IF NOT EXISTS index_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sources (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                root_path TEXT NOT NULL UNIQUE,
+                name TEXT UNIQUE,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS documents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_id INTEGER NOT NULL DEFAULT 0,
+                path TEXT NOT NULL,
+                file_hash TEXT NOT NULL,
+                doc_type TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(source_id, path),
+                FOREIGN KEY (source_id) REFERENCES sources(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_documents_source_id ON documents(source_id);
+
+            CREATE TABLE IF NOT EXISTS chunks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chunk_id TEXT NOT NULL UNIQUE,
+                document_id INTEGER NOT NULL,
+                doc_path TEXT NOT NULL,
+                doc_type TEXT NOT NULL,
+                content TEXT NOT NULL,
+                metadata_json TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_chunks_document_id ON chunks(document_id);
+            CREATE INDEX IF NOT EXISTS idx_chunks_doc_path ON chunks(doc_path);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+                content,
+                content='chunks',
+                content_rowid='id',
+                tokenize='unicode61 remove_diacritics 2'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
+                INSERT INTO chunks_fts(rowid, content) VALUES (new.id, new.content);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
+                INSERT INTO chunks_fts(chunks_fts, rowid, content)
+                VALUES ('delete', old.id, old.content);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE ON chunks BEGIN
+                INSERT INTO chunks_fts(chunks_fts, rowid, content)
+                VALUES ('delete', old.id, old.content);
+                INSERT INTO chunks_fts(rowid, content) VALUES (new.id, new.content);
+            END;
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vec USING vec0(
+                chunk_rowid INTEGER PRIMARY KEY,
+                embedding float[{self._configured_embedding_dim}] distance_metric=cosine
+            );
+            """
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO sources(id, root_path, name, created_at) "
+            "VALUES (0, '', '__default__', ?)",
+            (now_iso,),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO index_meta(key, value) VALUES ('embedding_dim', ?)",
+            (str(self._configured_embedding_dim),),
+        )
+        if self.embedding_model is not None:
+            conn.execute(
+                "INSERT OR REPLACE INTO index_meta(key, value) VALUES ('embedding_model', ?)",
+                (self.embedding_model,),
+            )
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
+        conn.commit()
+        self._resolved_embedding_dim = self._configured_embedding_dim
+
+    def _migrate_v1_to_v2(self, conn: sqlite3.Connection) -> None:
+        """Incrementally migrate a schema v1 database to v2 without losing existing data."""
+        now_iso = datetime.now(tz=UTC).isoformat()
+
+        # SQLite ignores PRAGMA foreign_keys = OFF inside an active transaction.
+        if conn.in_transaction:
+            conn.commit()
+        conn.execute("PRAGMA foreign_keys = OFF;")
+
+        try:
+            conn.execute("BEGIN;")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS sources (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    root_path TEXT NOT NULL UNIQUE,
+                    name TEXT UNIQUE,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO sources(id, root_path, name, created_at) "
+                "VALUES (0, '', '__default__', ?)",
+                (now_iso,),
+            )
+
+            conn.execute(
+                """
+                CREATE TABLE documents_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_id INTEGER NOT NULL DEFAULT 0,
+                    path TEXT NOT NULL,
+                    file_hash TEXT NOT NULL,
+                    doc_type TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(source_id, path),
+                    FOREIGN KEY (source_id) REFERENCES sources(id) ON DELETE CASCADE
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO documents_new(source_id, path, file_hash, doc_type, updated_at)
+                SELECT 0, path, file_hash, doc_type, updated_at FROM documents
+                """
+            )
+
+            # Drop old FTS triggers before rebuilding chunks so chunks_fts is not duplicated.
+            conn.execute("DROP TRIGGER IF EXISTS chunks_ai;")
+            conn.execute("DROP TRIGGER IF EXISTS chunks_ad;")
+            conn.execute("DROP TRIGGER IF EXISTS chunks_au;")
+
+            conn.execute(
+                """
+                CREATE TABLE chunks_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chunk_id TEXT NOT NULL UNIQUE,
+                    document_id INTEGER NOT NULL,
+                    doc_path TEXT NOT NULL,
+                    doc_type TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO chunks_new(
+                    id, chunk_id, document_id, doc_path, doc_type,
+                    content, metadata_json, content_hash
+                )
+                SELECT
+                    c.id, c.chunk_id, d.id, c.doc_path, c.doc_type,
+                    c.content, c.metadata_json, c.content_hash
+                FROM chunks c
+                JOIN documents_new d ON d.path = c.doc_path AND d.source_id = 0
+                """
+            )
+
+            conn.execute("DROP TABLE chunks;")
+            conn.execute("DROP TABLE documents;")
+            conn.execute("ALTER TABLE documents_new RENAME TO documents;")
+            conn.execute("ALTER TABLE chunks_new RENAME TO chunks;")
+
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_documents_source_id ON documents(source_id);"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_chunks_document_id ON chunks(document_id);"
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_doc_path ON chunks(doc_path);")
+
+            conn.execute(
+                """
+                CREATE TRIGGER chunks_ai AFTER INSERT ON chunks BEGIN
+                    INSERT INTO chunks_fts(rowid, content) VALUES (new.id, new.content);
+                END
+                """
+            )
+            conn.execute(
+                """
+                CREATE TRIGGER chunks_ad AFTER DELETE ON chunks BEGIN
+                    INSERT INTO chunks_fts(chunks_fts, rowid, content)
+                    VALUES ('delete', old.id, old.content);
+                END
+                """
+            )
+            conn.execute(
+                """
+                CREATE TRIGGER chunks_au AFTER UPDATE ON chunks BEGIN
+                    INSERT INTO chunks_fts(chunks_fts, rowid, content)
+                    VALUES ('delete', old.id, old.content);
+                    INSERT INTO chunks_fts(rowid, content) VALUES (new.id, new.content);
+                END
+                """
+            )
+
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
+            conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON;")
+
+        fk_violations = conn.execute("PRAGMA foreign_key_check;").fetchall()
+        if fk_violations:
+            raise RuntimeError(
+                "Foreign key check failed after v1->v2 migration: "
+                f"{len(fk_violations)} violation(s)"
+            )
+
+    def _validate_and_sync_meta(self, conn: sqlite3.Connection) -> None:
+        dim_row = conn.execute(
+            "SELECT value FROM index_meta WHERE key = 'embedding_dim'"
+        ).fetchone()
+        if dim_row is not None:
+            stored_dim = int(dim_row["value"])
+            if self._configured_embedding_dim is None:
+                self._resolved_embedding_dim = stored_dim
+            elif stored_dim != self._configured_embedding_dim:
+                raise ValueError(
+                    f"Database embedding_dim={stored_dim} does not match configured "
+                    f"embedding_dim={self._configured_embedding_dim}."
+                )
+            else:
+                self._resolved_embedding_dim = stored_dim
+
+        model_row = conn.execute(
+            "SELECT value FROM index_meta WHERE key = 'embedding_model'"
+        ).fetchone()
+        if self.embedding_model is not None:
+            if model_row is not None:
+                stored_model = str(model_row["value"])
+                if stored_model != self.embedding_model:
+                    raise ValueError(
+                        f"Database embedding_model={stored_model!r} does not match configured "
+                        f"embedding_model={self.embedding_model!r}."
+                    )
+            else:
+                conn.execute(
+                    "INSERT OR REPLACE INTO index_meta(key, value) VALUES ('embedding_model', ?)",
+                    (self.embedding_model,),
+                )
+                conn.commit()
+
+    def register_source(self, root_path: Path | str, name: str | None = None) -> int:
+        """Register or fetch an indexed root directory source and return its source_id."""
+        resolved = Path(root_path).resolve()
+        root_str = resolved.as_posix()
+
+        row = self.conn.execute(
+            "SELECT id FROM sources WHERE root_path = ?",
+            (root_str,),
+        ).fetchone()
+        if row is not None:
+            return int(row["id"])
+
+        now_iso = datetime.now(tz=UTC).isoformat()
+        if name is not None:
+            source_name = name
+        else:
+            base_name = resolved.name or root_str
+            existing_names = {
+                str(r["name"])
+                for r in self.conn.execute(
+                    "SELECT name FROM sources WHERE name IS NOT NULL"
+                ).fetchall()
+            }
+            source_name = base_name
+            suffix = 2
+            while source_name in existing_names:
+                source_name = f"{base_name}-{suffix}"
+                suffix += 1
+
+        with self.conn:
+            cursor = self.conn.execute(
+                "INSERT INTO sources(root_path, name, created_at) VALUES (?, ?, ?)",
+                (root_str, source_name, now_iso),
+            )
+            assert cursor.lastrowid is not None
+            return int(cursor.lastrowid)
+
+    def list_sources(self) -> list[dict[str, Any]]:
+        """List registered directory sources (excluding the internal sentinel source)."""
+        rows = self.conn.execute(
+            "SELECT id, root_path, name, created_at FROM sources WHERE id != 0 ORDER BY id"
+        ).fetchall()
+        return [
+            {
+                "id": int(row["id"]),
+                "root_path": str(row["root_path"]),
+                "name": str(row["name"]) if row["name"] is not None else None,
+                "created_at": str(row["created_at"]),
+            }
+            for row in rows
+        ]
+
+    def get_document_hashes(self, source_id: int | None = None) -> dict[str, str]:
         """Return a mapping of indexed document paths to their stored SHA-256 hashes."""
-        rows = self.conn.execute("SELECT path, file_hash FROM documents").fetchall()
+        if source_id is not None:
+            rows = self.conn.execute(
+                "SELECT path, file_hash FROM documents WHERE source_id = ?",
+                (source_id,),
+            ).fetchall()
+        else:
+            rows = self.conn.execute("SELECT path, file_hash FROM documents").fetchall()
         return {str(row["path"]): str(row["file_hash"]) for row in rows}
 
     def upsert_document(
@@ -208,6 +492,7 @@ class HybridDatabase:
         doc_type: DocType,
         chunks: Sequence[Chunk],
         embeddings: Sequence[Sequence[float]],
+        source_id: int = 0,
     ) -> int:
         """Atomically replace a document's chunks, FTS entries, and vector embeddings."""
         if len(chunks) != len(embeddings):
@@ -215,10 +500,11 @@ class HybridDatabase:
                 f"chunks ({len(chunks)}) and embeddings ({len(embeddings)}) must have equal length"
             )
 
+        expected_dim = self.embedding_dim
         for emb in embeddings:
-            if len(emb) != self.embedding_dim:
+            if len(emb) != expected_dim:
                 raise ValueError(
-                    f"Embedding dimension mismatch: expected {self.embedding_dim}, got {len(emb)}"
+                    f"Embedding dimension mismatch: expected {expected_dim}, got {len(emb)}"
                 )
 
         now_iso = datetime.now(tz=UTC).isoformat()
@@ -226,29 +512,39 @@ class HybridDatabase:
         with self.conn:
             # 1. Remove previous vector entries for this document before cascading chunk delete.
             self.conn.execute(
-                "DELETE FROM chunks_vec WHERE chunk_rowid IN "
-                "(SELECT id FROM chunks WHERE doc_path = ?)",
-                (doc_path,),
+                "DELETE FROM chunks_vec WHERE chunk_rowid IN ("
+                "SELECT c.id FROM chunks c "
+                "JOIN documents d ON d.id = c.document_id "
+                "WHERE d.source_id = ? AND d.path = ?"
+                ")",
+                (source_id, doc_path),
             )
             # 2. Remove previous document (ON DELETE CASCADE cleans chunks + chunks_fts trigger).
-            self.conn.execute("DELETE FROM documents WHERE path = ?", (doc_path,))
+            self.conn.execute(
+                "DELETE FROM documents WHERE source_id = ? AND path = ?",
+                (source_id, doc_path),
+            )
 
             # 3. Insert updated document record.
-            self.conn.execute(
-                "INSERT INTO documents(path, file_hash, doc_type, updated_at) VALUES (?, ?, ?, ?)",
-                (doc_path, file_hash, doc_type.value, now_iso),
+            doc_cursor = self.conn.execute(
+                "INSERT INTO documents(source_id, path, file_hash, doc_type, updated_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (source_id, doc_path, file_hash, doc_type.value, now_iso),
             )
+            document_id = doc_cursor.lastrowid
 
             # 4. Insert chunks (triggers sync chunks_fts) and corresponding vectors.
             for chunk, embedding in zip(chunks, embeddings, strict=True):
                 cursor = self.conn.execute(
                     """
                     INSERT INTO chunks(
-                        chunk_id, doc_path, doc_type, content, metadata_json, content_hash
-                    ) VALUES (?, ?, ?, ?, ?, ?)
+                        chunk_id, document_id, doc_path, doc_type,
+                        content, metadata_json, content_hash
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         chunk.chunk_id,
+                        document_id,
                         doc_path,
                         chunk.doc_type.value,
                         chunk.content,
@@ -264,15 +560,32 @@ class HybridDatabase:
 
         return len(chunks)
 
-    def delete_document(self, doc_path: str) -> bool:
+    def delete_document(self, doc_path: str, source_id: int | None = None) -> bool:
         """Atomically remove a document and all of its chunks, FTS entries, and vectors."""
         with self.conn:
-            self.conn.execute(
-                "DELETE FROM chunks_vec WHERE chunk_rowid IN "
-                "(SELECT id FROM chunks WHERE doc_path = ?)",
-                (doc_path,),
-            )
-            cursor = self.conn.execute("DELETE FROM documents WHERE path = ?", (doc_path,))
+            if source_id is not None:
+                self.conn.execute(
+                    "DELETE FROM chunks_vec WHERE chunk_rowid IN ("
+                    "SELECT c.id FROM chunks c "
+                    "JOIN documents d ON d.id = c.document_id "
+                    "WHERE d.source_id = ? AND d.path = ?"
+                    ")",
+                    (source_id, doc_path),
+                )
+                cursor = self.conn.execute(
+                    "DELETE FROM documents WHERE source_id = ? AND path = ?",
+                    (source_id, doc_path),
+                )
+            else:
+                self.conn.execute(
+                    "DELETE FROM chunks_vec WHERE chunk_rowid IN ("
+                    "SELECT c.id FROM chunks c "
+                    "JOIN documents d ON d.id = c.document_id "
+                    "WHERE d.path = ?"
+                    ")",
+                    (doc_path,),
+                )
+                cursor = self.conn.execute("DELETE FROM documents WHERE path = ?", (doc_path,))
             return cursor.rowcount > 0
 
     def search_bm25(self, query: str, top_k: int = 20) -> list[tuple[Chunk, float]]:

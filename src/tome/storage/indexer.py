@@ -12,7 +12,7 @@ from tome.ingestion.code_parser import CodeParser
 from tome.ingestion.notes_parser import NotesParser
 from tome.ingestion.pdf_parser import PdfParser
 from tome.ingestion.scanner import DirectoryScanner, ScannedFile
-from tome.models import Chunk, DocType
+from tome.models import Chunk, ChunkMetadata, DocType
 from tome.storage.database import HybridDatabase
 from tome.storage.embedder import EmbedderProtocol
 
@@ -85,18 +85,21 @@ class IncrementalIndexer:
         If provided, ``on_progress(completed, total, current_rel_path)`` is invoked
         after each new or modified file is processed.
         """
-        known_hashes = self.db.get_document_hashes()
-        scan_result = self.scanner.scan(root, known_hashes=known_hashes)
+        root_resolved = root.resolve()
+        source_id = self.db.register_source(root_resolved)
+        source_root = root_resolved.as_posix()
+        known_hashes = self.db.get_document_hashes(source_id=source_id)
+        scan_result = self.scanner.scan(root_resolved, known_hashes=known_hashes)
 
         deleted_count = 0
         for deleted_path in scan_result.deleted_paths:
-            if self.db.delete_document(deleted_path):
+            if self.db.delete_document(deleted_path, source_id=source_id):
                 deleted_count += 1
 
         indexed_new = 0
         reindexed_modified = 0
         chunks_written = 0
-        failed: list[tuple[str, str]] = []
+        failed: list[tuple[str, str]] = list(scan_result.skipped_errors)
 
         work_items: list[tuple[bool, ScannedFile]] = [
             *((True, item) for item in scan_result.new_files),
@@ -106,7 +109,11 @@ class IncrementalIndexer:
 
         for idx, (is_new, scanned_file) in enumerate(work_items, start=1):
             try:
-                written = self._index_file(scanned_file)
+                written = self._index_file(
+                    scanned_file,
+                    source_id=source_id,
+                    source_root=source_root,
+                )
                 chunks_written += written
                 if is_new:
                     indexed_new += 1
@@ -133,23 +140,40 @@ class IncrementalIndexer:
                 return parser
         return None
 
-    def _index_file(self, scanned_file: ScannedFile) -> int:
+    def _index_file(
+        self,
+        scanned_file: ScannedFile,
+        source_id: int = 0,
+        source_root: str | None = None,
+    ) -> int:
         parser = self._find_parser(scanned_file.path)
         if parser is None:
             raise ValueError(f"No parser registered for file: {scanned_file.relative_path}")
 
         raw_chunks = parser.parse(scanned_file.path)
-        normalized_chunks = [
-            Chunk(
-                chunk_id=make_chunk_id(scanned_file.relative_path, idx),
-                doc_path=scanned_file.relative_path,
-                doc_type=chunk.doc_type,
-                content=chunk.content,
-                metadata=chunk.metadata,
-                content_hash=chunk.content_hash,
+        normalized_chunks: list[Chunk] = []
+        for idx, chunk in enumerate(raw_chunks):
+            meta = chunk.metadata
+            if source_root is not None:
+                meta = ChunkMetadata(
+                    start_line=meta.start_line,
+                    end_line=meta.end_line,
+                    page=meta.page,
+                    symbol_name=meta.symbol_name,
+                    section_path=meta.section_path,
+                    language=meta.language,
+                    extra={**meta.extra, "source_root": source_root},
+                )
+            normalized_chunks.append(
+                Chunk(
+                    chunk_id=make_chunk_id(f"s{source_id}/{scanned_file.relative_path}", idx),
+                    doc_path=scanned_file.relative_path,
+                    doc_type=chunk.doc_type,
+                    content=chunk.content,
+                    metadata=meta,
+                    content_hash=chunk.content_hash,
+                )
             )
-            for idx, chunk in enumerate(raw_chunks)
-        ]
 
         doc_type = (
             normalized_chunks[0].doc_type
@@ -169,4 +193,5 @@ class IncrementalIndexer:
             doc_type=doc_type,
             chunks=normalized_chunks,
             embeddings=embeddings,
+            source_id=source_id,
         )
