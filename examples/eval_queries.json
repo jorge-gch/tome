@@ -118,5 +118,17 @@
     "expected_doc": "code/simd_dot.cpp",
     "expected_section": "l2_normalize",
     "category": "identifier"
+  },
+  {
+    "query": "TypeScript HybridClient selectTopHits and formatCitation helper",
+    "expected_doc": "code/search_client.ts",
+    "expected_section": "HybridClient",
+    "category": "identifier"
+  },
+  {
+    "query": "vec0 metadata column doc_type native KNN pre-filtering and mtime_ns fast-path",
+    "expected_doc": "notes/hybrid_overview.pdf",
+    "expected_section": "pre-filtering",
+    "category": "concept"
   }
 ]

@@ -157,3 +157,46 @@ def test_default_models_are_supported_by_fastembed() -> None:
     assert DEFAULT_EMBEDDING_MODEL in supported_embedders
     assert supported_embedders[DEFAULT_EMBEDDING_MODEL] == TomeConfig().embedding_dim
     assert DEFAULT_RERANKER_MODEL in supported_rerankers
+
+
+def test_config_toml_hierarchy_weights_and_url_validation(tmp_path: Path) -> None:
+    from tome.config import is_local_url
+
+    user_cfg = tmp_path / "user_config.toml"
+    user_cfg.write_text(
+        "[tome]\nrrf_k = 40\nbm25_weight = 1.5\nollama_model = 'phi3'\n",
+        encoding="utf-8",
+    )
+    proj_dir = tmp_path / "project"
+    proj_dir.mkdir()
+    proj_cfg = proj_dir / ".tome.toml"
+    proj_cfg.write_text(
+        "rrf_k = 55\nvector_weight = 2.0\n",
+        encoding="utf-8",
+    )
+
+    loaded = TomeConfig.load(
+        env={"TOME_OLLAMA_MODEL": "qwen2.5:7b"},
+        cwd=proj_dir,
+        user_config_path=user_cfg,
+    )
+    assert loaded.rrf_k == 55  # project overrides user
+    assert loaded.bm25_weight == pytest.approx(1.5)  # inherited from user
+    assert loaded.vector_weight == pytest.approx(2.0)  # from project
+    assert loaded.ollama_model == "qwen2.5:7b"  # env overrides user
+
+    bad_key_cfg = tmp_path / "bad_key.toml"
+    bad_key_cfg.write_text("nonexistent_key = 123\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unknown configuration key"):
+        TomeConfig.from_toml(bad_key_cfg)
+
+    with pytest.raises(ValueError, match="ollama_base_url"):
+        TomeConfig(ollama_base_url="ftp://localhost:11434")
+
+    with pytest.raises(ValueError, match="bm25_weight must be >= 0.0"):
+        TomeConfig(bm25_weight=-0.5)
+
+    assert is_local_url("http://localhost:11434") is True
+    assert is_local_url("http://127.0.0.1:11434") is True
+    assert is_local_url("http://[::1]:11434") is True
+    assert is_local_url("https://example.com:11434") is False

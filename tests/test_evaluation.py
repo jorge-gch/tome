@@ -99,7 +99,7 @@ def test_eval_dataset_integrity_and_markdown_table() -> None:
         ]
     )
     assert (
-        "| Estrategia | Recall@3 | Recall@5 | MRR | Latencia p50 (ms) | Latencia p95 (ms) |"
+        "| Strategy | Recall@3 | Recall@5 | MRR | Latency p50 (ms) | Latency p95 (ms) |"
         in table
     )
     assert "| `bm25` | 0.800 | 0.900 | 0.750 | 1.2 | 2.8 |" in table
@@ -129,7 +129,7 @@ def test_run_benchmark_across_all_four_modes(
         indexer = IncrementalIndexer(db=db, embedder=embedder, config=config)
         stats = indexer.index_directory(SAMPLE_CORPUS_DIR)
         assert stats.failed_files == ()
-        assert stats.indexed_new == 6
+        assert stats.indexed_new == 8
 
         engine = HybridSearchEngine(
             db=db,

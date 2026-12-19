@@ -30,6 +30,9 @@ class DatabaseStatus:
     total_chunks: int
     total_vectors: int
     last_updated_at: str | None
+    embedding_model: str | None = None
+    embedding_dim: int | None = None
+    sources_count: int = 0
 
 
 _FTS_TOKEN_RE = re.compile(r"\w+", re.UNICODE)
@@ -987,6 +990,88 @@ class HybridDatabase:
         """Run SQLite FTS5 integrity-check on chunks_fts."""
         self.conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('integrity-check')")
 
+    def check_integrity(self) -> list[str]:
+        """Run comprehensive DB health checks and return human-readable issues (empty = OK)."""
+        issues: list[str] = []
+
+        fk_violations = self.conn.execute("PRAGMA foreign_key_check;").fetchall()
+        if fk_violations:
+            issues.append(f"Foreign key violations detected: {len(fk_violations)}")
+
+        try:
+            self.check_fts_integrity()
+        except sqlite3.Error as exc:
+            issues.append(f"FTS5 integrity check failed: {exc}")
+
+        chunk_count = self.count_chunks()
+        vector_count = self.count_vectors()
+        if chunk_count != vector_count:
+            issues.append(
+                f"Chunk/vector count mismatch: {chunk_count} chunks vs {vector_count} vectors"
+            )
+
+        dim_row = self.conn.execute(
+            "SELECT value FROM index_meta WHERE key = 'embedding_dim'"
+        ).fetchone()
+        if dim_row is None:
+            issues.append("Missing 'embedding_dim' entry in index_meta")
+
+        return issues
+
+    def list_documents(
+        self,
+        doc_type: DocType | None = None,
+        path_prefix: str | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """List indexed documents with chunk counts and source root paths."""
+        where_clauses: list[str] = []
+        params: list[object] = []
+
+        if doc_type is not None:
+            where_clauses.append("d.doc_type = ?")
+            params.append(doc_type.value)
+
+        if path_prefix:
+            where_clauses.append(r"d.path LIKE ? ESCAPE '\'")
+            params.append(_escape_like_prefix(path_prefix))
+
+        where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+        limit_sql = ""
+        if limit is not None:
+            limit_sql = "LIMIT ?"
+            params.append(limit)
+
+        rows = self.conn.execute(
+            f"""
+            SELECT
+                d.path,
+                d.doc_type,
+                d.updated_at,
+                s.root_path AS source_root,
+                COUNT(c.id) AS chunk_count
+            FROM documents d
+            JOIN sources s ON s.id = d.source_id
+            LEFT JOIN chunks c ON c.document_id = d.id
+            {where_sql}
+            GROUP BY d.id
+            ORDER BY d.path ASC, s.root_path ASC
+            {limit_sql}
+            """,
+            params,
+        ).fetchall()
+
+        return [
+            {
+                "path": str(row["path"]),
+                "doc_type": str(row["doc_type"]),
+                "updated_at": str(row["updated_at"]),
+                "source_root": str(row["source_root"]),
+                "chunk_count": int(row["chunk_count"]),
+            }
+            for row in rows
+        ]
+
     def get_status(self) -> DatabaseStatus:
         """Return aggregate index statistics (counts by type, chunks, size, last update)."""
         rows = self.conn.execute(
@@ -996,9 +1081,21 @@ class HybridDatabase:
         last_row = self.conn.execute("SELECT MAX(updated_at) AS last_ts FROM documents").fetchone()
         last_updated = str(last_row["last_ts"]) if (last_row and last_row["last_ts"]) else None
 
+        meta_rows = self.conn.execute("SELECT key, value FROM index_meta").fetchall()
+        meta = {str(r["key"]): str(r["value"]) for r in meta_rows}
+        embedding_dim = int(meta["embedding_dim"]) if "embedding_dim" in meta else None
+        embedding_model = meta.get("embedding_model")
+        sources_count = int(
+            self.conn.execute("SELECT COUNT(*) FROM sources WHERE id != 0").fetchone()[0]
+        )
+
         size_bytes = 0
         if str(self.db_path) != ":memory:" and self.db_path.exists():
             size_bytes = self.db_path.stat().st_size
+            for suffix in ("-wal", "-shm"):
+                sidecar = self.db_path.with_name(f"{self.db_path.name}{suffix}")
+                if sidecar.exists():
+                    size_bytes += sidecar.stat().st_size
 
         return DatabaseStatus(
             db_path=self.db_path,
@@ -1008,6 +1105,9 @@ class HybridDatabase:
             total_chunks=self.count_chunks(),
             total_vectors=self.count_vectors(),
             last_updated_at=last_updated,
+            embedding_model=embedding_model,
+            embedding_dim=embedding_dim,
+            sources_count=sources_count,
         )
 
     @staticmethod

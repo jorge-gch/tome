@@ -125,6 +125,7 @@ def run_benchmark(
     queries: Sequence[EvalQuery],
     modes: Sequence[SearchMode] = DEFAULT_MODES,
     top_k: int = 5,
+    warmup: bool = True,
 ) -> list[ModeBenchmarkResult]:
     """Evaluate all requested retrieval modes over ``queries`` and aggregate IR metrics."""
     if top_k < 5:
@@ -134,6 +135,10 @@ def run_benchmark(
     n = len(queries)
 
     for mode in modes:
+        if warmup and queries and mode is not SearchMode.BM25:
+            # Prime lazy ONNX embedder/reranker before measuring latencies.
+            engine.search(query=queries[0].query, mode=mode, top_k=top_k)
+
         hits_3 = 0
         hits_5 = 0
         rr_sum = 0.0
@@ -166,7 +171,7 @@ def run_benchmark(
 def format_markdown_table(results: Sequence[ModeBenchmarkResult]) -> str:
     """Format benchmark results as a GitHub-flavored Markdown table ready for README.md."""
     lines = [
-        "| Estrategia | Recall@3 | Recall@5 | MRR | Latencia p50 (ms) | Latencia p95 (ms) |",
+        "| Strategy | Recall@3 | Recall@5 | MRR | Latency p50 (ms) | Latency p95 (ms) |",
         "| :--- | :---: | :---: | :---: | :---: | :---: |",
     ]
     for row in results:
@@ -184,30 +189,30 @@ def format_markdown_table(results: Sequence[ModeBenchmarkResult]) -> str:
 def main(argv: Sequence[str] | None = None) -> None:
     """Run the end-to-end benchmark on a corpus directory and print a Markdown summary table."""
     parser = argparse.ArgumentParser(
-        description="Ejecuta el benchmark IR de Tome sobre los 4 modos de recuperación."
+        description="Run the Tome IR benchmark across all 4 retrieval modes."
     )
     parser.add_argument(
         "--corpus",
         type=Path,
         default=Path("examples/sample_corpus"),
-        help="Directorio del corpus de prueba.",
+        help="Path to the evaluation corpus directory.",
     )
     parser.add_argument(
         "--queries",
         type=Path,
         default=Path("examples/eval_queries.json"),
-        help="Archivo JSON con consultas etiquetadas.",
+        help="Path to the labeled JSON queries file.",
     )
     parser.add_argument(
         "--top-k",
         type=int,
         default=5,
-        help="Número de resultados evaluados por consulta (>= 5).",
+        help="Number of results evaluated per query (>= 5).",
     )
     args = parser.parse_args(argv)
 
     queries = load_eval_queries(args.queries)
-    config = TomeConfig.from_env()
+    config = TomeConfig.load()
     embedder = FastEmbedder(
         model_name=config.embedding_model,
         dimension=config.embedding_dim,

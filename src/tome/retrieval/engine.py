@@ -33,8 +33,8 @@ class HybridSearchEngine:
         embedder: EmbedderProtocol,
         config: TomeConfig | None = None,
         reranker: RerankerProtocol | None = None,
-        bm25_weight: float = 1.0,
-        vector_weight: float = 1.0,
+        bm25_weight: float | None = None,
+        vector_weight: float | None = None,
     ) -> None:
         self.db = db
         self.config = config or TomeConfig()
@@ -48,8 +48,8 @@ class HybridSearchEngine:
                 enabled=self.config.enable_rerank,
             )
         )
-        self.bm25_weight = bm25_weight
-        self.vector_weight = vector_weight
+        self.bm25_weight = self.config.bm25_weight if bm25_weight is None else bm25_weight
+        self.vector_weight = self.config.vector_weight if vector_weight is None else vector_weight
 
     def search(
         self,

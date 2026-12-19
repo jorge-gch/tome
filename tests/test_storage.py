@@ -524,6 +524,71 @@ def test_indexer_global_batching_and_corrupt_file_isolation(
         db.check_fts_integrity()
 
 
+def test_database_list_documents_status_wal_and_check_integrity(tmp_path: Path) -> None:
+    pytest.importorskip("sqlite_vec")
+
+    db_path = tmp_path / "ops.db"
+    with HybridDatabase(db_path=db_path, embedding_dim=4, embedding_model="test/ops") as db:
+        src_id = db.register_source(tmp_path)
+        c1 = Chunk(
+            chunk_id="s1/code/a.py::0",
+            doc_path="code/a.py",
+            doc_type=DocType.CODE,
+            content="def alpha(): return 1",
+        )
+        c2 = Chunk(
+            chunk_id="s1/notes/b.md::0",
+            doc_path="notes/b.md",
+            doc_type=DocType.MARKDOWN,
+            content="# Beta\n\nSome notes.",
+        )
+        db.upsert_document(
+            c1.doc_path,
+            c1.content_hash,
+            c1.doc_type,
+            [c1],
+            [[1.0, 0.0, 0.0, 0.0]],
+            source_id=src_id,
+        )
+        db.upsert_document(
+            c2.doc_path,
+            c2.content_hash,
+            c2.doc_type,
+            [c2],
+            [[0.0, 1.0, 0.0, 0.0]],
+            source_id=src_id,
+        )
+
+        # Simulate a WAL sidecar file to verify status includes its size.
+        wal_path = db_path.with_name(f"{db_path.name}-wal")
+        if not wal_path.exists():
+            wal_path.write_bytes(b"0" * 1024)
+
+        status = db.get_status()
+        assert status.embedding_model == "test/ops"
+        assert status.embedding_dim == 4
+        assert status.sources_count == 1
+        assert status.db_size_bytes >= db_path.stat().st_size
+
+        all_docs = db.list_documents()
+        assert [d["path"] for d in all_docs] == ["code/a.py", "notes/b.md"]
+        assert all_docs[0]["chunk_count"] == 1
+        assert all_docs[0]["source_root"] == tmp_path.resolve().as_posix()
+
+        code_docs = db.list_documents(doc_type=DocType.CODE)
+        assert [d["path"] for d in code_docs] == ["code/a.py"]
+        prefix_docs = db.list_documents(path_prefix="notes/", limit=1)
+        assert [d["path"] for d in prefix_docs] == ["notes/b.md"]
+
+        assert db.check_integrity() == []
+
+        # Deleting a vector without deleting its chunk triggers an integrity mismatch.
+        db.conn.execute("DELETE FROM chunks_vec WHERE chunk_rowid = 1")
+        db.conn.commit()
+        issues = db.check_integrity()
+        assert any("mismatch" in issue.lower() for issue in issues)
+
+
 def test_embedding_model_and_dim_mismatch_and_posix_permissions(tmp_path: Path) -> None:
     pytest.importorskip("sqlite_vec")
 

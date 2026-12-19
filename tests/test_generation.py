@@ -76,7 +76,7 @@ def test_format_citation_and_context_block() -> None:
     assert messages[0]["content"] == STRICT_SYSTEM_PROMPT
     assert INSUFFICIENT_EVIDENCE_MSG in messages[0]["content"]
     assert "<document" in messages[0]["content"]
-    assert "no confiables" in messages[0]["content"]
+    assert "untrusted" in messages[0]["content"]
     assert messages[1]["role"] == "user"
     assert "[archivo.py:L12-L40]" in messages[1]["content"]
     assert "[tema3.pdf, p. 8]" in messages[1]["content"]
@@ -250,7 +250,7 @@ def test_cli_ask_streams_answer_and_handles_ollama_errors(
     res = runner.invoke(cli_main.app, ["ask", "¿Qué valor de k usa rrf?", "--db", str(db_file)])
     assert res.exit_code == 0, res.output
     assert "Usa k=60 [archivo.py:L12-L40]." in res.output
-    assert "Fuentes recuperadas:" in res.output
+    assert "Retrieved sources:" in res.output
 
     # Simulate Ollama unreachable
     def down_handler(request: httpx.Request) -> httpx.Response:
@@ -268,6 +268,15 @@ def test_cli_ask_streams_answer_and_handles_ollama_errors(
     assert res_err.exit_code == 1
     assert "ollama serve" in res_err.output
 
+    # Empty retrieval result must NOT print a misleading Answer (<model>): header
+    res_empty = runner.invoke(
+        cli_main.app,
+        ["ask", "nonexistent_term_xyz", "--mode", "bm25", "--type", "pdf", "--db", str(db_file)],
+    )
+    assert res_empty.exit_code == 0, res_empty.output
+    assert "Answer (" not in res_empty.output
+    assert "No matching context found" in res_empty.output
+
 
 def test_ollama_synthesizer_malformed_ndjson_http500_and_stream_error() -> None:
     httpx = pytest.importorskip("httpx")
@@ -282,7 +291,7 @@ def test_ollama_synthesizer_malformed_ndjson_http500_and_stream_error() -> None:
         return httpx.Response(200, content=b"{not valid json\n")
 
     synth_bad = OllamaSynthesizer(transport=httpx.MockTransport(bad_json_handler))
-    with pytest.raises(OllamaError, match="JSON inválida"):
+    with pytest.raises(OllamaError, match="Invalid JSON"):
         synth_bad.synthesize("¿Qué es BM25?", _sample_results())
 
     # 2. HTTP 500 raises OllamaError

@@ -106,8 +106,7 @@ class NotesParser(BaseParser):
 
         # State machine variables for atomic blocks
         state: str = "normal"  # normal | fence | math_dollar | math_bracket | latex_env
-        fence_char: str = ""
-        fence_len: int = 0
+        fence_close_re: re.Pattern[str] | None = None
         env_name: str = ""
         env_depth: int = 0
         atomic_lines: list[str] = []
@@ -145,9 +144,9 @@ class NotesParser(BaseParser):
 
             if state == "fence":
                 atomic_lines.append(line)
-                close_re = re.compile(rf"^[ ]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}\s*$")
-                if close_re.match(line):
+                if fence_close_re is not None and fence_close_re.match(line):
                     flush_atomic(line_no)
+                    fence_close_re = None
                     state = "normal"
                 continue
 
@@ -188,6 +187,9 @@ class NotesParser(BaseParser):
                     marker = fence_match.group(1)
                     fence_char = marker[0]
                     fence_len = len(marker)
+                    fence_close_re = re.compile(
+                        rf"^[ ]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}\s*$"
+                    )
                     atomic_lines = [line]
                     atomic_start = line_no
                     state = "fence"
